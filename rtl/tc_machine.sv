@@ -297,13 +297,14 @@ wire [31:0] bus_rdata_adapter;
 wire        bus_adapter_active;
 wire        bus_req_adapter;
 reg         bus_line_ack;
-reg  [31:0] bus_line_rdata;
 reg         bus_miss_ack;
-reg  [31:0] bus_miss_rdata;
+// Shared fast-path read data register: bus_line_ack (kept-line hit) and
+// bus_miss_ack (same-clock RAM miss / split store completion) are mutually
+// exclusive, saving 32 FFs and one 32-bit mux stage onto bus_rdata.
+reg  [31:0] bus_fast_rdata;
 
 assign bus_ack   = bus_line_ack || bus_miss_ack || bus_ack_adapter;
-assign bus_rdata = bus_line_ack ? bus_line_rdata :
-                   bus_miss_ack ? bus_miss_rdata : bus_rdata_adapter;
+assign bus_rdata = (bus_line_ack || bus_miss_ack) ? bus_fast_rdata : bus_rdata_adapter;
 
 // The AP68040 walks its page tables over its own bus (they reach the
 // service FSM as ordinary CPU transactions): the wombat walker port is idle.
@@ -335,9 +336,8 @@ wire        sb_pending;
 wire        lb_ok, lb_wait;   // the kept line for next_ap68040's line burst
 wire [127:0] lb_data;
 reg         fl_ok;            // fl_addr is flushed and written back
-reg         wb_pend;          // fl_line is being written to RAM
+reg         wb_pend;          // fl_line (held stable by next_ap68040 until next fl_req) is being written to RAM
 reg   [1:0] wb_k;
-reg [127:0] wb_line;
 
 next_ap68040 #(.FPU_REVISION(8'h41)) cpu (
 	.clk(clk),
@@ -742,18 +742,19 @@ tc_scc #(.CLK_HZ(CLK_HZ)) scc (
 // always fitted (a 2.88 MB drive: 720K, 1.44M and 2.88M images); its
 // sector data moves through the SCSI DMA channel (tc_scsi flp_*) while
 // CTRL_82077 selects it.
-// The controller has next_system's 16-bit port (addr[3:1] word, be[1] the
-// even byte).  This bus is 32-bit with byte +n on lane 3 - (n & 3), so an
-// access is presented as its upper half (+0,+1: lanes 3,2), then its lower
-// half (+2,+3: lanes 1,0), one clock each, only for halves with enabled
-// lanes -- a FIFO read (+5) then pops once, as a byte access must.
+// The 82077AA controller ($02014100..+9) exposes next_system's 16-bit word
+// port (addr[3:1] word, be[1] even byte, be[0] odd byte), whereas tc_machine's
+// I/O bus is 32-bit big-endian (byte +n on lane 3 - (n & 3)) and holds
+// io_addr / io_we / io_wdata stable until flp_ack.  Presenting enabled byte
+// lanes one byte per clock via fc_rem pops the data FIFO (+5) once per byte
+// read and lets next_floppy decode a single active byte lane at a time
+// (eliminating ~300 ALMs of duplicated 2-lane register/command write logic).
 wire [15:0] fc_rdata;
-reg   [1:0] fc_st;                // 0 idle, 1 upper half, 2 lower half
-reg         fc_we;
-reg   [3:0] fc_be;
-reg   [1:0] fc_a;                 // io_addr[3:2]: the longword at +0, +4, +8
-reg  [31:0] fc_wd;
-wire        fc_lo = (fc_st == 2'd2);
+reg   [3:0] fc_rem;               // remaining big-endian byte lanes [3:0]
+wire  [1:0] fc_lane     = fc_rem[3] ? 2'd0 : fc_rem[2] ? 2'd1 : fc_rem[1] ? 2'd2 : 2'd3;
+wire  [3:0] fc_mask     = 4'b1000 >> fc_lane;
+wire  [3:0] fc_next_rem = fc_rem & ~fc_mask;
+wire        fc_lo       = fc_lane[1];
 
 // next_floppy takes a mount only outside its reset (its medium block is the
 // else-branch of `if (reset)`), and a mount can arrive while the machine is
@@ -775,9 +776,9 @@ wire        fm_go = fm_pend && !dev_rst;
 
 next_floppy #(.CLK_HZ(CLK_HZ), .RSV3(8'h03), .RSV6(8'hC0)) floppy (
 	.clk(clk), .reset(dev_rst),
-	.sel(fc_st != 2'd0), .addr({fc_a, fc_lo, 1'b0}), .we(fc_we),
-	.be(fc_lo ? fc_be[1:0] : fc_be[3:2]),
-	.wdata(fc_lo ? fc_wd[15:0] : fc_wd[31:16]),
+	.sel(fc_rem != 4'b0000), .addr({io_addr[3:2], fc_lo, 1'b0}), .we(io_we),
+	.be(fc_lane[0] ? 2'b01 : 2'b10),
+	.wdata(fc_lo ? io_wdata[15:0] : io_wdata[31:16]),
 	.rdata(fc_rdata),
 	.int_floppy(int_floppy), .flp_select(flp_select),
 	.mo_gpo(1'b0),                // no optical drive on a NeXTstation
@@ -795,33 +796,34 @@ reg        zero_ack;
 always @(posedge clk) begin
 	flp_ack  <= 0;
 	zero_ack <= io_stb && io_dev == D_ZERO && !io_tmc;
-	case (fc_st)
-	2'd0: if (io_stb && io_dev == D_FLP && !io_tmc) begin
-		fc_we <= io_we; fc_be <= io_be; fc_a <= io_addr[3:2]; fc_wd <= io_wdata;
-		flp_rdata <= 32'd0;
-		fc_st <= (io_be[3:2] != 2'b00) ? 2'd1 : 2'd2;
+	if (fc_rem == 4'b0000) begin
+		if (io_stb && io_dev == D_FLP && !io_tmc) begin
+			flp_rdata <= 32'd0;
+			fc_rem <= (io_be != 4'b0000) ? io_be : 4'b1000;
+		end
+	end else begin
+		case (fc_lane)
+		2'd0: flp_rdata[31:24] <= fc_rdata[15:8];
+		2'd1: flp_rdata[23:16] <= fc_rdata[7:0];
+		2'd2: flp_rdata[15:8]  <= fc_rdata[15:8];
+		default: flp_rdata[7:0] <= fc_rdata[7:0];
+		endcase
+		fc_rem <= fc_next_rem;
+		if (fc_next_rem == 4'b0000) flp_ack <= 1;
 	end
-	2'd1: begin
-		flp_rdata[31:16] <= fc_rdata;
-		if (fc_be[1:0] != 2'b00) fc_st <= 2'd2;
-		else begin fc_st <= 2'd0; flp_ack <= 1; end
-	end
-	default: begin
-		flp_rdata[15:0] <= fc_rdata;
-		fc_st <= 2'd0; flp_ack <= 1;
-	end
-	endcase
-	if (dev_rst) fc_st <= 2'd0;
+	if (dev_rst) fc_rem <= 4'b0000;
 end
 
+// Only one addressed I/O device pulses *_ack per io_stb transaction (zero_ack
+// drives 0), so a flat AND-OR tree replaces a 12-level priority mux cascade.
 wire        io_ack   = tmc_ack | scr_ack | intc_ack | tim_ack | dac_ack | kms_ack |
                        dma_ack | enet_ack | esp_ack | scc_ack | flp_ack | dsp_ack | zero_ack;
-wire [31:0] io_rdata = tmc_ack  ? tmc_rdata  : scr_ack  ? scr_rdata  :
-                       intc_ack ? intc_rdata : tim_ack  ? tim_rdata  :
-                       dac_ack  ? dac_rdata  : kms_ack  ? kms_rdata  :
-                       dma_ack  ? dma_rdata  : enet_ack ? enet_rdata :
-                       esp_ack  ? esp_rdata  : scc_ack  ? scc_rdata  :
-                       flp_ack  ? flp_rdata  : dsp_ack  ? dsp_rdata  : 32'd0;
+wire [31:0] io_rdata = ({32{tmc_ack}}  & tmc_rdata)  | ({32{scr_ack}}  & scr_rdata)  |
+                       ({32{intc_ack}} & intc_rdata) | ({32{tim_ack}}  & tim_rdata)  |
+                       ({32{dac_ack}}  & dac_rdata)  | ({32{kms_ack}}  & kms_rdata)  |
+                       ({32{dma_ack}}  & dma_rdata)  | ({32{enet_ack}} & enet_rdata) |
+                       ({32{esp_ack}}  & esp_rdata)  | ({32{scc_ack}}  & scc_rdata)  |
+                       ({32{flp_ack}}  & flp_rdata)  | ({32{dsp_ack}}  & dsp_rdata);
 wire        io_berr  = tmc_ack && tmc_berr;
 
 //----------------------------------------------------------------------------
@@ -945,20 +947,6 @@ assign      lb_data  = lb_vram ? mem_vline_data : mem_line_data;
 assign bus_req_adapter = bus_req && !bus_line_match && !bus_vline_match && !bus_line_wait && !bus_wr_direct && !wr_split_pend &&
                          !bus_first_miss && !svc_bus_direct && !bus_miss_ack && !bus_line_ack;
 
-always @(posedge clk) begin
-	if (!nreset) begin
-		bus_line_ack   <= 0;
-		bus_line_rdata <= 0;
-	end
-	else if (ce) begin
-		bus_line_ack <= 0;
-		if (!bus_line_ack && (bus_line_match || bus_vline_match)) begin
-			bus_line_ack   <= 1;
-			bus_line_rdata <= bus_vline_match ? bus_vline_data : bus_line_data;
-		end
-	end
-end
-
 wire cpu_want = !wb_pend && (walker_pend || bus_first_miss || bus_wr_direct ||
                 (b_req && !b_ack && !cpu_berr && !line_cpu_wait));
 // a DMA beat of RAM waits for its line's flush
@@ -993,7 +981,6 @@ always @(posedge clk) begin
 		fl_stale       <= 0;
 		wb_pend        <= 0;
 		wb_k           <= 0;
-		wb_line        <= 0;
 		dma_turn       <= 0;
 		dm_ack         <= 0;
 		dm_err         <= 0;
@@ -1006,8 +993,9 @@ always @(posedge clk) begin
 		walker_berr    <= 0;
 		b_ack          <= 0;
 		b_rdata        <= 0;
+		bus_line_ack   <= 0;
 		bus_miss_ack   <= 0;
-		bus_miss_rdata <= 0;
+		bus_fast_rdata <= 0;
 		wr_split_pend  <= 0;
 		wr_split_addr  <= 0;
 		wr_split_be    <= 0;
@@ -1036,7 +1024,12 @@ always @(posedge clk) begin
 		walker_ack   <= 0;
 		walker_berr  <= 0;
 		b_ack        <= 0;
+		bus_line_ack <= 0;
 		bus_miss_ack <= 0;
+		if (!bus_line_ack && (bus_line_match || bus_vline_match)) begin
+			bus_line_ack   <= 1;
+			bus_fast_rdata <= bus_vline_match ? bus_vline_data : bus_line_data;
+		end
 		mem_wp_valid <= 0;
 		cpu_berr     <= 0;
 		io_stb       <= 0;
@@ -1055,7 +1048,6 @@ always @(posedge clk) begin
 			if (fl_dirty) begin
 				wb_pend <= 1;
 				wb_k    <= 0;
-				wb_line <= fl_line;
 			end
 			else fl_ok <= !fl_stale && !fill_hit;
 		end
@@ -1075,7 +1067,7 @@ always @(posedge clk) begin
 			mem_wp_data    <= wr_split_data;
 			mem_wp_vram    <= 0;
 			bus_miss_ack   <= 1;
-			bus_miss_rdata <= 0;
+			bus_fast_rdata <= 0;
 		end
 		if (!walker_req) walker_armed <= 1;
 
@@ -1093,7 +1085,7 @@ always @(posedge clk) begin
 				mem_write_q    <= 1;
 				mem_addr_q     <= ram_sdram({fl_addr, wb_k});
 				mem_be_q       <= 4'b1111;
-				mem_wdata  <= wb_line[127 - 32 * wb_k -: 32];
+				mem_wdata  <= fl_line[127 - 32 * wb_k -: 32];
 				mem_memsel_q   <= MSEL_RAM;
 				svc        <= S_MEM;
 			end
@@ -1147,7 +1139,7 @@ always @(posedge clk) begin
 					end
 					else begin
 						bus_miss_ack   <= 1;
-						bus_miss_rdata <= 0;
+						bus_fast_rdata <= 0;
 					end
 				end
 				else if (!walker_pend && line_cpu_match) begin
@@ -1245,7 +1237,7 @@ always @(posedge clk) begin
 			end
 			else if (svc_bus_direct) begin
 				bus_miss_ack   <= 1;
-				bus_miss_rdata <= mem_rdata;
+				bus_fast_rdata <= mem_rdata;
 			end
 			else begin
 				b_ack   <= 1;
