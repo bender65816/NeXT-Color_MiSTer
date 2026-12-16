@@ -100,8 +100,10 @@ module dsp56k_core (
     input             int_host_rcv,   // status bit 16 (HRDF)
     input             int_host_trx,   // status bit 17 (HTDE)
     input             int_host_cmd,   // status bit 18 (HCP)
-    input             int_ssi_rcv,    // status bit 6
-    input             int_ssi_trx,    // status bit 8
+    input             int_ssi_rcv,    // status bit 6 (RDF)
+    input             int_ssi_rcv_ex, // status bit 7 (ROE -> P:$000E)
+    input             int_ssi_trx,    // status bit 8 (TDE)
+    input             int_ssi_trx_ex, // status bit 9 (TUE -> P:$0012)
     input             msk_host_rcv,   // HCR.HRIE
     input             msk_host_trx,   // HCR.HTIE
     input             msk_host_cmd,   // HCR.HCIE
@@ -1531,8 +1533,8 @@ module dsp56k_core (
                             else if (p_hr) vec = 5'd16;
                             else vec = 5'd17;
                         end else begin
-                            if (p_sr) vec = 5'd6;
-                            else vec = 5'd8;
+                            if (p_sr) vec = int_ssi_rcv_ex ? 5'd7 : 5'd6;
+                            else      vec = int_ssi_trx_ex ? 5'd9 : 5'd8;
                         end
                     end
                 end

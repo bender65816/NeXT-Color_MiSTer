@@ -314,7 +314,8 @@ int main(int argc, char **argv) {
     top->mem_en = 1; top->irqb = 0;
     top->perx_rdata = 0; top->pery_rdata = 0;
     top->int_host_rcv = 0; top->int_host_trx = 1; top->int_host_cmd = 0;
-    top->int_ssi_rcv = 0; top->int_ssi_trx = 0;
+    top->int_ssi_rcv = 0; top->int_ssi_rcv_ex = 0;
+    top->int_ssi_trx = 0; top->int_ssi_trx_ex = 0;
     top->msk_host_rcv = 0; top->msk_host_trx = 0; top->msk_host_cmd = 0;
     top->msk_ssi_rcv = 0; top->msk_ssi_trx = 0;
     top->ipr = 0; top->hc_vector = 0x12; top->boot_we = 0; top->boot_pos = 0;

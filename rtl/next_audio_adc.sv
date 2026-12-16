@@ -14,7 +14,8 @@ module next_audio_adc #(
 	input                    clk,
 	input                    reset,
 	inout              [3:0] ADC_BUS,
-	output reg signed [15:0] audio_in
+	output reg signed [15:0] audio_in,
+	output reg signed [15:0] audio_in_wb
 );
 
 wire [11:0] raw;
@@ -33,6 +34,8 @@ reg signed [24:0] bias;
 wire signed [24:0] raw_fixed  = $signed({1'b0, raw, 12'd0});
 wire signed [24:0] bias_error = raw_fixed - bias;
 wire signed [12:0] centered   = $signed({1'b0, raw}) - $signed({1'b0, bias[23:12]});
+reg  signed [12:0] prev_centered;
+wire signed [13:0] wb_sum     = {centered[12], centered} + {prev_centered[12], prev_centered};
 
 reg         [2:0] count;
 reg         [8:0] write_pos, filled, base, available, tap;
@@ -117,7 +120,7 @@ always @(posedge clk) begin
 		write_pos <= 0; filled <= 0; base <= 0; available <= 0; tap <= 0;
 		busy <= 0; read_valid <= 0; read_last <= 0; read_present <= 0;
 		product_valid <= 0; product_last <= 0; product <= 0;
-		accumulator <= 0; audio_in <= 0;
+		accumulator <= 0; audio_in <= 0; prev_centered <= 0; audio_in_wb <= 0;
 	end else begin
 		sync_d        <= raw_sync;
 		read_valid    <= busy;
@@ -142,6 +145,8 @@ always @(posedge clk) begin
 			else if (!have_bias) begin bias <= raw_fixed; have_bias <= 1'b1; end
 			else begin
 				bias <= bias + (bias_error >>> 10);
+				prev_centered <= centered;
+				audio_in_wb   <= $signed({wb_sum, 2'b00});
 				history[write_pos] <= centered;
 				write_pos <= write_pos + 9'd1;
 				if (filled < 9'd321) filled <= filled + 9'd1;

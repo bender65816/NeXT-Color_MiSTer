@@ -493,13 +493,14 @@ always @(posedge clk_sys) begin
 	end
 end
 
-wire signed [15:0] adc_audio_in;
+wire signed [15:0] adc_audio_in, adc_audio_in_wb;
 next_audio_adc #(.CLK_REAL_HZ(CLK_SYS_HZ)) adc_input
 (
 	.clk(clk_sys),
 	.reset(reset),
 	.ADC_BUS(ADC_BUS),
-	.audio_in(adc_audio_in)
+	.audio_in(adc_audio_in),
+	.audio_in_wb(adc_audio_in_wb)
 );
 
 tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
@@ -597,6 +598,7 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.led(led),
 	.reset_req(reset_req),
 	.audio_in(status[16] ? adc_audio_in : 16'sd0),
+	.audio_in_wb(status[16] ? adc_audio_in_wb : 16'sd0),
 	.audio_l(audio_l), .audio_r(audio_r),
 
 	.dbg_berr(),
