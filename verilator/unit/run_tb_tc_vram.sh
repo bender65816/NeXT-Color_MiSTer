@@ -9,10 +9,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${TMPDIR:-/tmp}/tb_tc_vram"
 mkdir -p "$OUT"
 
-RTL=("$ROOT/rtl/tc_dpram_dc.sv" "$ROOT/rtl/tc_vtiming.sv" "$ROOT/rtl/tc_vram.sv")
+RTL=("$ROOT/rtl/tc_dpram_dc.sv" "$ROOT/rtl/tc_vtiming.sv" "$ROOT/rtl/tc_bt463.sv" "$ROOT/rtl/tc_vram.sv")
 TB=("$ROOT/verilator/ddr3_model.sv" "$ROOT/verilator/unit/tb_tc_vram.sv")
 
 echo "== lint (verilator)"
+verilator --lint-only -Wall --top-module tc_bt463 "$ROOT/rtl/tc_bt463.sv"
 verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
 	-Wno-PINCONNECTEMPTY -Wno-EOFNEWLINE -Wno-SYNCASYNCNET -Wno-PROCASSINIT \
 	--top-module tc_vram "${RTL[@]}"

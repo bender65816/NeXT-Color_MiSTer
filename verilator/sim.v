@@ -117,17 +117,23 @@ wire [127:0] debug_status2;
 // the Bt463 display palette: the machine sends its writes to the scan-out's
 // palette RAMs (tc_vram); this sim-only copy feeds the PNG dumper's lut_*
 wire  [2:0] pal_we;
-wire  [3:0] pal_n;
+wire  [9:0] pal_n;
 wire  [7:0] pal_d;
+wire        wtt_we;
+wire  [3:0] wtt_n;
+wire [23:0] wtt_d;
+wire [20:0] bt_cfg;
 reg   [7:0] sh_r [0:15], sh_g [0:15], sh_b [0:15];
 integer shi;
 initial for (shi = 0; shi < 16; shi = shi + 1) begin
 	sh_r[shi] = 8'd0; sh_g[shi] = 8'd0; sh_b[shi] = 8'd0;
 end
 always @(posedge clk_sys) begin
-	if (pal_we[0]) sh_r[pal_n] <= pal_d;
-	if (pal_we[1]) sh_g[pal_n] <= pal_d;
-	if (pal_we[2]) sh_b[pal_n] <= pal_d;
+	if (pal_n[9:8] == 2'd0 && pal_n[3:0] == 4'd0) begin
+		if (pal_we[0]) sh_r[pal_n[7:4]] <= pal_d;
+		if (pal_we[1]) sh_g[pal_n[7:4]] <= pal_d;
+		if (pal_we[2]) sh_b[pal_n[7:4]] <= pal_d;
+	end
 end
 genvar shg;
 generate for (shg = 0; shg < 16; shg = shg + 1) begin : g_sh
@@ -194,6 +200,10 @@ tc_machine machine
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 
 	.ps2_key(ps2_key),
@@ -353,6 +363,10 @@ tc_memsys memsys
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 	.vga_r(VGA_R),
 	.vga_g(VGA_G),
