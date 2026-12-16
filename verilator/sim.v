@@ -255,8 +255,16 @@ tc_machine machine
 
 	.scc_txd_a(),
 	.scc_rxd_a(1'b1),
+	.scc_cts_a_n(1'b0),
+	.scc_dcd_a_n(1'b0),
+	.scc_rts_a_n(),
+	.scc_dtr_a_n(),
 	.scc_txd_b(),
 	.scc_rxd_b(1'b1),
+	.scc_cts_b_n(1'b0),
+	.scc_dcd_b_n(1'b0),
+	.scc_rts_b_n(),
+	.scc_dtr_b_n(),
 
 	.led(led),
 	.reset_req(reset_req),
