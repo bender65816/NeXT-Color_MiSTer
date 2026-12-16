@@ -406,6 +406,23 @@ initial begin : test
 	rd32(R_KMDATA, q); check(q == 32'h010001FF, $sformatf("deferred mouse event %08x", q));
 	key(0, PS2_A, 0);      expect_ev(kev(0, 1, NK_a), "'a' break after mouse");
 
+	key(0, PS2_A, 1);
+	mouse_pkt(8'h08, 8'd1, 8'd0);
+	mouse_pkt(8'h08, 8'd2, 8'd0);
+	key(0, PS2_A, 0);
+	mouse_pkt(8'h09, 8'd3, 8'd1);
+	key(0, PS2_1, 1);
+	key(0, PS2_1, 0);
+	rd32(R_SND, q);    check(q[22] && !q[21], "interleaved burst: no overrun");
+	expect_ev(kev(0, 0, NK_a), "burst[0] 'a' make");
+	expect_ev(32'h010001FF,    "burst[1] mouse +1");
+	expect_ev(32'h010001FD,    "burst[2] mouse +2");
+	expect_ev(kev(0, 1, NK_a), "burst[3] 'a' break");
+	expect_ev(32'h010003FA,    "burst[4] mouse +3/+1 L-down");
+	expect_ev(kev(0, 0, NK_1), "burst[5] '1' make");
+	expect_ev(kev(0, 1, NK_1), "burst[6] '1' break");
+	expect_none("interleaved burst drained cleanly");
+
 	// --- NMI: Command-Command-` (KMS_MAGIC_NMI_LR) ----------------------------
 	key(1, PS2_LWIN, 1);   expect_ev(kev(MOD_LCMD, 0, 7'h00), "L-Win = L-Command");
 	key(1, PS2_RWIN, 1);   expect_ev(kev(MOD_LCMD | MOD_RCMD, 0, 7'h00), "R-Win = R-Command");
@@ -511,12 +528,15 @@ initial begin : test
 	wr8(R_SND, 8'h88);
 	rd8(R_SND, b);     check(b == 8'h88, "sound status: SNDOUT/SNDIN_DMA_ENABLE r/w");
 	wr8(R_SND, 8'h00);
-	rom_send_cmd(8'h0B, 32'd0);          // sound in on: no CODEC, nothing happens
-	rom_send_cmd(8'h03, 32'd0);          // sound in off
-	rom_send_cmd(8'hC7, 32'h12345678);   // analog sound out: ignored
+	rom_send_cmd(8'h0B, 32'd0);
+	rom_send_cmd(8'h03, 32'd0);
+	rom_send_cmd(8'hC7, 32'h12345678);
 	rd32(R_SND, q);    check(q == 32'h0000_02C6,
 	                         $sformatf("sound status 0, no KM message: %08x", q));
 	check(!so_req && !int_snd_ovrun, "sound in / analog out start nothing");
+	check(audio_l == 16'sh1234 && audio_r == 16'sh5678,
+	      $sformatf("ASNDOUT $C7 direct stereo sample L=%04x R=%04x", audio_l, audio_r));
+	rom_send_cmd(8'hC7, 32'd0);
 	expect_none("after sound commands");
 
 	// --- KMS_ENABLE 1->0 resets the KMS; disabled KMS drops events ----------
@@ -575,6 +595,8 @@ initial begin : test
 		repeat (200) @(negedge clk);
 		rd8(R_SND, b);
 		check(b == 8'h60 && int_snd_ovrun, $sformatf("sound: underrun + request, INT_SOUND_OVRUN (%02x)", b));
+		rd8(R_CMD, b);
+		check(b == 8'h0F, $sformatf("sound: st_cmd reports SO_UNDR $0F (%02x)", b));
 		wr8(R_SND, 8'h20);                        // while sound out runs: no effect
 		rd8(R_SND, b);
 		check(b == 8'h60 && int_snd_ovrun, "sound: underrun stays while sound out runs");
@@ -679,6 +701,15 @@ initial begin : test
 	rom_send_cmd(8'hC6, 32'h00000000);
 	rd32(R_SND, q);    check(q[22], "looped-back $C6 0 arrives as KM data");
 	rd32(R_KMDATA, q); check(q == 32'd0, "looped-back data");
+
+	rom_send_cmd(8'h07, 32'd0);
+	rd8(R_SND, b);     check(b == 8'h40 && !int_snd_ovrun, $sformatf("TX_LOOP $07 sets SNDOUT_DMA_REQUEST (%02x)", b));
+	rd8(R_CMD, b);     check(b == 8'h07, $sformatf("TX_LOOP $07 sets st_cmd=$07 (%02x)", b));
+	rom_send_cmd(8'h0F, 32'd0);
+	rd8(R_SND, b);     check(b == 8'h60 && int_snd_ovrun, $sformatf("TX_LOOP $0F sets UNDERRUN|REQUEST (%02x)", b));
+	rd8(R_CMD, b);     check(b == 8'h0F, $sformatf("TX_LOOP $0F sets st_cmd=$0F (%02x)", b));
+	wr8(R_SND, 8'h20);
+	rd8(R_SND, b);     check(b == 8'h00 && !int_snd_ovrun, $sformatf("clear looped underrun (%02x)", b));
 
 	// --- machine reset --------------------------------------------------------
 	@(negedge clk); reset = 1'b1;

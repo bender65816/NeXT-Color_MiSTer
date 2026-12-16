@@ -822,13 +822,56 @@ end
 // Audio: tc_kms's samples (clk_sys) are taken into CLK_AUDIO once they read
 // the same twice (they change at 44.1 kHz), and the MT32-pi's I2S (already
 // CLK_AUDIO) is added with saturation when it is in use.
-reg [15:0] kms_l1, kms_l2, kms_l, kms_r1, kms_r2, kms_r;
+localparam [31:0] AUD_RESAMP_SR = 32'd44100;
+reg [31:0] aud_sr_acc;
+wire [32:0] aud_sr_sum = {1'b0, aud_sr_acc} + {1'b0, AUD_RESAMP_SR};
+wire aud_sr_tick = (aud_sr_sum >= CLK_SYS_HZ);
+reg [31:0] aud_hold;
+reg        aud_tgl;
+always @(posedge clk_sys) begin
+	if (reset) begin
+		aud_sr_acc <= 32'd0;
+		aud_hold   <= 32'd0;
+		aud_tgl    <= 1'b0;
+	end else begin
+		aud_sr_acc <= aud_sr_tick ? (aud_sr_sum[31:0] - CLK_SYS_HZ) : aud_sr_sum[31:0];
+		if (aud_sr_tick) begin
+			aud_hold <= {audio_l, audio_r};
+			aud_tgl  <= ~aud_tgl;
+		end
+	end
+end
+
+reg        aud_tgl_meta;
+reg  [1:0] aud_tgl_s;
+reg signed [15:0] aud_prev_l, aud_curr_l, aud_prev_r, aud_curr_r;
+reg signed [15:0] kms_l, kms_r;
+reg [23:0] aud_ph;
 reg [15:0] mix_l, mix_r;
 always @(posedge CLK_AUDIO) begin
+	reg signed [16:0] diff_l, diff_r;
+	reg signed [32:0] prod_l, prod_r;
 	reg [16:0] sum_l, sum_r;
 
-	kms_l1 <= audio_l; kms_l2 <= kms_l1; if (kms_l1 == kms_l2) kms_l <= kms_l2;
-	kms_r1 <= audio_r; kms_r2 <= kms_r1; if (kms_r1 == kms_r2) kms_r <= kms_r2;
+	aud_tgl_meta <= aud_tgl;
+	aud_tgl_s    <= {aud_tgl_s[0], aud_tgl_meta};
+	if (aud_tgl_s[1] ^ aud_tgl_s[0]) begin
+		aud_prev_l <= aud_curr_l;
+		aud_prev_r <= aud_curr_r;
+		{aud_curr_l, aud_curr_r} <= aud_hold;
+		aud_ph <= 24'd0;
+	end else if (aud_ph <= 24'hFFFFFF - 24'd30105) begin
+		aud_ph <= aud_ph + 24'd30105;
+	end else begin
+		aud_ph <= 24'hFFFFFF;
+	end
+
+	diff_l = $signed({aud_curr_l[15], aud_curr_l}) - $signed({aud_prev_l[15], aud_prev_l});
+	diff_r = $signed({aud_curr_r[15], aud_curr_r}) - $signed({aud_prev_r[15], aud_prev_r});
+	prod_l = diff_l * $signed({1'b0, aud_ph[23:9]});
+	prod_r = diff_r * $signed({1'b0, aud_ph[23:9]});
+	kms_l <= aud_prev_l + 16'(prod_l >>> 15);
+	kms_r <= aud_prev_r + 16'(prod_r >>> 15);
 
 	sum_l = {kms_l[15], kms_l} + (mt32_use ? {mt32_i2s_l[15], mt32_i2s_l} : 17'd0);
 	sum_r = {kms_r[15], kms_r} + (mt32_use ? {mt32_i2s_r[15], mt32_i2s_r} : 17'd0);
