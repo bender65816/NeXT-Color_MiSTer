@@ -20,6 +20,7 @@ module tc_memsys
 (
 	input             clk_sys,
 	input             clk_ram,       // 3x clk_sys, same PLL, phase aligned
+	input             clk_ram_ph,    // 3x clk_sys, -3.72 ns phase-shifted SDRAM_CLK
 	input             clk_vid,
 	input             reset,         // clk_sys (machine reset)
 	input             reset_vid,     // clk_vid
@@ -115,6 +116,7 @@ sdram_beat32 #(.RAM_HZ(RAM_HZ)) sdr
 	.init      (sdram_init),
 	.clk_sys   (clk_sys),
 	.clk_ram   (clk_ram),
+	.clk_ram_ph(clk_ram_ph),
 
 	.req       (mem_req && is_ram),
 	.we        (mem_write),

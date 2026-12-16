@@ -31,6 +31,7 @@ module sdram
 (
 	input             init,        // reset to initialize RAM
 	input             clk,         // clock ~100MHz
+	input             clk_sdram,   // phase-shifted SDRAM_CLK source (-3.72 ns)
 
 	inout      [15:0] SDRAM_DQ,    // 16 bit bidirectional data bus
 	output reg [12:0] SDRAM_A,     // 13 bit multiplexed address bus
@@ -145,7 +146,7 @@ localparam STATE_WR2       = 28;
 // synthesis (they were already static, and an initialiser on a reg is the
 // power-up value either way) and it makes the state machine visible to a
 // waveform viewer.
-reg [CAS_LATENCY:0] data_ready_delay = 0;
+reg [CAS_LATENCY+1:0] data_ready_delay = 0;
 reg  [3:0] read_tail = 0;
 reg        saved_wr;
 reg [12:0] cas_addr;
@@ -467,7 +468,7 @@ always @(posedge clk) begin
 				end
 				else begin
 					command    <= CMD_READ;
-					data_ready_delay[CAS_LATENCY] <= 1;
+					data_ready_delay[CAS_LATENCY+1] <= 1;
 					read_tail <= BURST_LENGTH - 1;
 				end
 			end
@@ -551,9 +552,9 @@ altddio_out
 )
 sdramclk_ddr
 (
-	.datain_h(1'b0),
-	.datain_l(1'b1),
-	.outclock(clk),
+	.datain_h(1'b1),
+	.datain_l(1'b0),
+	.outclock(clk_sdram),
 	.dataout(SDRAM_CLK),
 	.aclr(1'b0),
 	.aset(1'b0),
