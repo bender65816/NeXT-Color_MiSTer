@@ -222,6 +222,24 @@ initial begin : main
 	rem = crc32_calc('h400, 64);
 	check(rem == 32'hDEBB_20E3, $sformatf("64-byte received frame passes IEEE 802.3 FCS residue (%08x)", rem));
 
+	// Check 7: Turbo ROM post_enet_test single-descriptor TX without EN_EOP or SUPDATE
+	en_wr8(4'h0, 8'hBE);
+	en_wr8(4'h2, 8'hDF);
+	dma_wr32(17'h00150, 32'h0014_0000);
+	dma_wr32(17'h04150, 32'h0400_0500);
+	dma_wr32(17'h04154, 32'h0400_0800);
+	dma_wr32(17'h00150, 32'h0005_0000);
+	dma_wr32(17'h00110, 32'h0014_0000);
+	dma_wr32(17'h04110, 32'h0400_0100);
+	dma_wr32(17'h04114, 32'h0400_0110); // EN_EOP (bit 31) = 0!
+	dma_wr32(17'h00110, 32'h0001_0000); // ENABLE=1, SUPDATE=0!
+	k = 0;
+	while (!int_en_rx && k < 2000) begin @(posedge clk); k++; end
+	repeat (4) @(posedge clk);
+	en_rd8(4'h0, b, err);
+	check(int_en_rx && (b[7] == 1'b1),
+	      "Turbo single-buffer !EN_EOP & !SUPDATE TX completes with TX_READY");
+
 	if (errors == 0) begin
 		$display("PASS: tb_tc_enet (%0d checks)", checks);
 		$finish;

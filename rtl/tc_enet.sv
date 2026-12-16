@@ -257,9 +257,13 @@ always @(posedge clk) begin
 		E_TX_CHAIN: begin
 			if (in_reset || !tx_mode[7])
 				est <= E_IDLE;
-			else if (!et_done && et_enable) begin
-				et_req <= et_room;
-				est    <= E_TX;
+			else if (!et_done) begin
+				if (et_enable) begin
+					et_req <= et_room;
+					est    <= E_TX;
+				end else begin
+					est    <= E_SEND;
+				end
 			end
 		end
 		E_SEND: begin
