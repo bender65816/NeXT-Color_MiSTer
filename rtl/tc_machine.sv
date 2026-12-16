@@ -175,8 +175,9 @@ module tc_machine
 	output            led,
 	output            reset_req,          // KMS magic reset: the top resets the machine
 
-	// sound in (next_audio_adc) and sound out (tc_kms + next_cd_audio)
+	// sound in (next_audio_adc) and sound out (tc_kms + next_cd_audio + tc_dsp56k SSI)
 	input signed [15:0] audio_in,
+	input signed [15:0] audio_in_wb,
 	output     [15:0] audio_l,
 	output     [15:0] audio_r,
 
@@ -584,16 +585,16 @@ tc_bt463 dac (
 
 // KMS (keyboard / mouse / sound out; the sound-out DMA channel is tc_tdma's)
 wire [31:0] kms_rdata; wire kms_ack;
-// Saturating 16-bit stereo sum of KMS sound-out and slot-3 Redbook CDDA:
-// sign-extend to 17 bits and clamp signed overflow (^mix[16:15]) to
-// +32767 / -32768 so concurrent full-scale playback never wraps.
-wire signed [15:0] kms_audio_l, kms_audio_r, cd_audio_l, cd_audio_r;
-wire signed [16:0] mix_audio_l = {kms_audio_l[15], kms_audio_l} + {cd_audio_l[15], cd_audio_l};
-wire signed [16:0] mix_audio_r = {kms_audio_r[15], kms_audio_r} + {cd_audio_r[15], cd_audio_r};
+// Saturating 16-bit stereo sum of KMS sound-out, slot-3 Redbook CDDA, and
+// DSP56001 SSI stereo output: sign-extend to 18 bits and clamp signed overflow
+// to +32767 / -32768 so concurrent full-scale playback never wraps.
+wire signed [15:0] kms_audio_l, kms_audio_r, cd_audio_l, cd_audio_r, dsp_audio_l, dsp_audio_r;
+wire signed [17:0] mix_audio_l = {{2{kms_audio_l[15]}}, kms_audio_l} + {{2{cd_audio_l[15]}}, cd_audio_l} + {{2{dsp_audio_l[15]}}, dsp_audio_l};
+wire signed [17:0] mix_audio_r = {{2{kms_audio_r[15]}}, kms_audio_r} + {{2{cd_audio_r[15]}}, cd_audio_r} + {{2{dsp_audio_r[15]}}, dsp_audio_r};
 reg         [15:0] audio_l_r, audio_r_r;
 always @(posedge clk) begin
-	audio_l_r <= (^mix_audio_l[16:15]) ? {mix_audio_l[16], {15{mix_audio_l[15]}}} : mix_audio_l[15:0];
-	audio_r_r <= (^mix_audio_r[16:15]) ? {mix_audio_r[16], {15{mix_audio_r[15]}}} : mix_audio_r[15:0];
+	audio_l_r <= (mix_audio_l[17:15] == 3'b000 || mix_audio_l[17:15] == 3'b111) ? mix_audio_l[15:0] : {mix_audio_l[17], {15{~mix_audio_l[17]}}};
+	audio_r_r <= (mix_audio_r[17:15] == 3'b000 || mix_audio_r[17:15] == 3'b111) ? mix_audio_r[15:0] : {mix_audio_r[17], {15{~mix_audio_r[17]}}};
 end
 assign audio_l = audio_l_r;
 assign audio_r = audio_r_r;
@@ -774,6 +775,10 @@ assign int_dsp = 1'b0;
 assign dd_req = 1'b0;  assign dd_we = 1'b0;  assign dd_wdata = 8'd0;
 assign ds_m_req = 1'b0;  assign ds_m_we = 1'b0;
 assign ds_m_addr = 29'd0;  assign ds_m_wdata = 64'd0;
+assign dsp_audio_l = 16'sd0;  assign dsp_audio_r = 16'sd0;
+/* verilator lint_off UNUSEDSIGNAL */
+wire signed [15:0] unused_audio_in_wb = audio_in_wb;
+/* verilator lint_on UNUSEDSIGNAL */
 `elsif NEXT_DSP_ARM
 tc_dsp #(.CLK_HZ(CLK_HZ)) dsp (
 	.clk(clk), .reset(dev_rst),
@@ -786,6 +791,10 @@ tc_dsp #(.CLK_HZ(CLK_HZ)) dsp (
 	.m_req(ds_m_req), .m_we(ds_m_we), .m_addr(ds_m_addr), .m_wdata(ds_m_wdata),
 	.m_rdata(enet_m_rdata), .m_ack(ds_m_ack)
 );
+assign dsp_audio_l = 16'sd0;  assign dsp_audio_r = 16'sd0;
+/* verilator lint_off UNUSEDSIGNAL */
+wire signed [15:0] unused_audio_in_wb = audio_in_wb;
+/* verilator lint_on UNUSEDSIGNAL */
 `else
 tc_dsp56k #(.CLK_HZ(CLK_HZ)) dsp (
 	.clk(clk), .reset(dev_rst),
@@ -794,7 +803,8 @@ tc_dsp56k #(.CLK_HZ(CLK_HZ)) dsp (
 	.rdata(dsp_rdata), .ack(dsp_ack),
 	.scr2(scr2), .dsp_ram96(dsp_ram96), .int_dsp(int_dsp),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
-	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend)
+	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend),
+	.audio_in(audio_in_wb), .ssi_audio_l(dsp_audio_l), .ssi_audio_r(dsp_audio_r)
 );
 assign ds_m_req = 1'b0;  assign ds_m_we = 1'b0;
 assign ds_m_addr = 29'd0;  assign ds_m_wdata = 64'd0;
