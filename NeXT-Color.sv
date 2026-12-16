@@ -436,8 +436,12 @@ wire [127:0] mem_vline_data;
 wire [31:0] tmc_hreg, tmc_vreg;
 wire        video_enable;
 wire   [2:0] pal_we;
-wire   [3:0] pal_n;
+wire   [9:0] pal_n;
 wire   [7:0] pal_d;
+wire         wtt_we;
+wire   [3:0] wtt_n;
+wire  [23:0] wtt_d;
+wire  [20:0] bt_cfg;
 wire        vbl_pulse;
 wire        led;
 
@@ -555,6 +559,10 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 
 	.ps2_key(kbd_key),
@@ -722,6 +730,10 @@ tc_memsys #(.RAM_HZ(3 * CLK_SYS_HZ)) memsys
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 	.vga_r(vga_r),
 	.vga_g(vga_g),

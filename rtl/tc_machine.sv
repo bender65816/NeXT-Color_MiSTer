@@ -87,10 +87,14 @@ module tc_machine
 	output     [31:0] tmc_hreg,
 	output     [31:0] tmc_vreg,
 	output            video_enable,
-	output      [2:0] pal_we,           // Bt463 display-palette writes (R, G, B one-hot)
-	output      [3:0] pal_n,
+	output      [2:0] pal_we,
+	output      [9:0] pal_n,
 	output      [7:0] pal_d,
-	input             vbl_pulse,          // clk domain, one pulse per frame
+	output            wtt_we,
+	output      [3:0] wtt_n,
+	output     [23:0] wtt_d,
+	output     [20:0] bt_cfg,
+	input             vbl_pulse,
 
 	// peripherals
 	input      [10:0] ps2_key,
@@ -542,10 +546,11 @@ tc_tmc tmc (
 // Bt463
 wire [31:0] dac_rdata; wire dac_ack;
 tc_bt463 dac (
-	.clk(clk), .reset(dev_rst),
+	.clk(clk), .reset(dev_rst), .vbl_pulse(vbl_pulse),
 	.stb(io_stb && io_dev == D_DAC && !io_tmc), .we(io_we), .be(io_be), .wdata(io_wdata),
 	.rdata(dac_rdata), .ack(dac_ack),
-	.pal_we(pal_we), .pal_n(pal_n), .pal_d(pal_d)
+	.pal_we(pal_we), .pal_n(pal_n), .pal_d(pal_d),
+	.wtt_we(wtt_we), .wtt_n(wtt_n), .wtt_d(wtt_d), .bt_cfg(bt_cfg)
 );
 
 // KMS (keyboard / mouse / sound out; the sound-out DMA channel is tc_tdma's)
