@@ -144,6 +144,7 @@ localparam CONF_STR = {
 	"h1P4R[40],Reset Hanging Notes;",
 
 	"P5O[8:6],Boot device,SCSI disk,Prompt,Network,Floppy;",
+	"P5O[17],Boot display,Graphical,Verbose;",
 	"P5O[5],Self test,On,Off;",
 	"P5O[15],DSP memory,24KB,96KB;",
 	"P5-;",
@@ -291,11 +292,23 @@ pll_vid pllv
 wire rom_index = (ioctl_index == 16'd0) || (ioctl_index[5:0] == 6'd1);
 reg  rom_loaded = 0;
 reg  rom_dl_d   = 0;
-reg  [7:0] rom_even = 0;      // the even byte of the halfword being loaded
+reg  [7:0] rom_even = 0;
+reg [47:0] rom_mac  = 48'd0;
 always @(posedge clk_sys) begin
 	rom_dl_d <= ioctl_download && rom_index;
 	if (rom_dl_d && !(ioctl_download && rom_index)) rom_loaded <= 1;
 	if (ioctl_wr && !ioctl_addr[0]) rom_even <= ioctl_dout;
+	if (ioctl_download && rom_index && ioctl_wr) begin
+		case (ioctl_addr)
+			27'd8:  rom_mac[47:40] <= ioctl_dout;
+			27'd9:  rom_mac[39:32] <= ioctl_dout;
+			27'd10: rom_mac[31:24] <= ioctl_dout;
+			27'd11: rom_mac[23:16] <= ioctl_dout;
+			27'd12: rom_mac[15:8]  <= ioctl_dout;
+			27'd13: rom_mac[7:0]   <= ioctl_dout;
+			default: ;
+		endcase
+	end
 end
 
 
@@ -328,8 +341,8 @@ end
 // cfg_pending ("Changes pending", menumask bit 0): a latched field differs.
 reg [125:0] cfg = 126'd0;
 always @(posedge clk_sys) if (config_reset) cfg <= status[125:0];
-assign cfg_pending = {status[8:3], status[15], status[57:55], status[125:121]} !=
-                     {cfg[8:3],    cfg[15],    cfg[57:55],    cfg[125:121]};
+assign cfg_pending = {status[8:3], status[15], status[17], status[57:55], status[125:121]} !=
+                     {cfg[8:3],    cfg[15],    cfg[17],    cfg[57:55],    cfg[125:121]};
 
 // Network interface: OSD order eth0, None, eth1, macvlan, tap0 -> Main's
 // NB_MODE_ 1, 0, 2, 3, 4 (support/next/next_enet.cpp).
@@ -353,19 +366,19 @@ wire [1:0] mem_max  = !sdram_sz[15]          ? 2'd3 :
 wire [1:0] mem_rank = (mem_want > mem_max) ? mem_max : mem_want;
 
 // Machine configuration, sampled while the machine is in reset.
-reg  [1:0] ram_cfg  = 2'd0;
-reg        pot_on   = 1'b1;
-reg [95:0] boot_cmd = 96'd0;
+reg  [1:0] ram_cfg     = 2'd0;
+reg        pot_on      = 1'b1;
+reg        verbose_pot = 1'b0;
+reg [95:0] boot_cmd    = 96'd0;
 always @(posedge clk_sys) if (config_reset) begin
-	// rank 1, 2, 3, 0 (32, 64, 128, 16 MB) -> ram_cfg 3, 0, 1, 2 (0 = 64 MB,
-	// 1 = 128 MB, 2 = 16 MB, 3 = 32 MB, rtl/tc_mccs1850.sv)
-	ram_cfg <= mem_rank - 2'd2;
-	pot_on  <= ~status[5];
-	case (status[8:6])                      // OSD order: SCSI disk, Prompt, Network, Floppy
+	ram_cfg     <= mem_rank - 2'd2;
+	pot_on      <= ~status[5];
+	verbose_pot <= status[17];
+	case (status[8:6])
 	3'd0:    boot_cmd <= {"sd", 80'd0};
 	3'd2:    boot_cmd <= {"en", 80'd0};
 	3'd3:    boot_cmd <= {"fd", 80'd0};
-	default: boot_cmd <= 96'd0;             // empty: the ROM stops at NeXT>
+	default: boot_cmd <= 96'd0;
 	endcase
 end
 
@@ -550,6 +563,8 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.osd_nmi(osd_nmi),
 	.timestamp(timestamp),
 	.pot_on(pot_on),
+	.verbose_pot(verbose_pot),
+	.rom_mac(rom_mac),
 	.boot_cmd(boot_cmd),
 	.nv_present(nv_mounted),
 	.nv_load_start(nv_load_start),
