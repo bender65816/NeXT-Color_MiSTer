@@ -301,6 +301,20 @@ function [3:0] dev_decode;
 	end
 endfunction
 
+function [3:0] dev_lanes;
+	input [16:2] o;
+	reg [16:0] a;
+	begin
+		a = {o, 2'b00};
+		if ((a & 17'h1E003) == 17'h10000 ||
+		    (a & 17'h1E1FC) == 17'h14108 ||
+		    (a & 17'h1E007) == 17'h16004)      dev_lanes = 4'b1000;
+		else if ((a & 17'h1E1FC) == 17'h14020 ||
+		         (a & 17'h1E007) == 17'h16000) dev_lanes = 4'b1100;
+		else                                   dev_lanes = 4'b1111;
+	end
+endfunction
+
 //----------------------------------------------------------------------------
 // CPU bundle and the transaction-to-beat adapter (quadra800.sv)
 //----------------------------------------------------------------------------
@@ -357,10 +371,15 @@ reg         fl_ok;            // fl_addr is flushed and written back
 reg         wb_pend;          // fl_line (held stable by next_ap68040 until next fl_req) is being written to RAM
 reg   [1:0] wb_k;
 
+wire [3:0] ram_bank_en = (ram_cfg == 2'd1) ? 4'b1111 :
+                         (ram_cfg == 2'd3) ? 4'b0001 : 4'b0011;
+wire       cpu_nresetout;
+
 next_ap68040 #(.FPU_REVISION(8'h41)) cpu (
 	.clk(clk),
 	.clk_cpu(clk_cpu),
 	.nreset(nreset),
+	.post_ram_en(ram_bank_en),
 
 	.ipl(~ipl),
 	.berr(cpu_berr),
@@ -391,7 +410,7 @@ next_ap68040 #(.FPU_REVISION(8'h41)) cpu (
 	.fill_line(fill_line),
 	.sb_pending(sb_pending),
 
-	.nresetout(),
+	.nresetout(cpu_nresetout),
 	.cacr_out(),
 	.vbr_out(),
 	.dbg_pc(),
@@ -443,7 +462,9 @@ reg  [31:0] io_wdata;
 reg   [3:0] io_dev;
 reg         io_tmc;           // the access is in the TMC window
 
-wire dev_rst = !nreset;
+reg  cpu_rst_q = 1'b0;
+always @(posedge clk) cpu_rst_q <= !nreset || !cpu_nresetout;
+wire dev_rst = !nreset || cpu_rst_q;
 
 wire        kms_power_key;
 wire        int_snd_ovrun;
@@ -527,14 +548,14 @@ wire [31:0] tim_rdata; wire tim_ack;
 tc_timers #(.CLK_HZ(CLK_HZ)) timers (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && (io_dev == D_EVC || io_dev == D_HCLK) && !io_tmc), .we(io_we),
-	.sel_hc(io_dev == D_HCLK), .a2(io_addr[2]), .be(io_be), .wdata(io_wdata),
+	.sel_hc(io_dev == D_HCLK), .a2(io_addr[2]), .be(io_be[3:2]), .wdata(io_wdata[31:16]),
 	.rdata(tim_rdata), .ack(tim_ack),
 	.int_timer(int_timer)
 );
 
 // TMC
 wire [31:0] tmc_rdata; wire tmc_ack, tmc_berr;
-tc_tmc tmc (
+tc_tmc #(.CLK_HZ(CLK_HZ)) tmc (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && io_tmc), .we(io_we), .addr(io_addr[15:2]), .be(io_be), .wdata(io_wdata),
 	.rdata(tmc_rdata), .ack(tmc_ack), .berr(tmc_berr),
@@ -1253,7 +1274,7 @@ always @(posedge clk) begin
 						svc        <= S_MEM;
 					end
 					3'd3: begin
-						if (dev_decode(a[16:2]) == D_NONE) svc <= S_BERR;
+						if (dev_decode(a[16:2]) == D_NONE || (be & dev_lanes(a[16:2])) == 4'd0) svc <= S_BERR;
 						else begin
 							io_stb   <= 1;
 							io_we    <= wr;
