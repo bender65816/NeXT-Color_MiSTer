@@ -173,6 +173,8 @@ set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:
 set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_bt463:dac"
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_tmc:tmc"
 set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_tmc:tmc"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|tc_printer:prn"
+set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|tc_printer:prn"
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|tc_machine:machine|next_cd_audio:cd_audio"
 set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:machine|next_cd_audio:cd_audio"
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|next_audio_adc:adc_input"
