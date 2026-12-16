@@ -76,6 +76,7 @@ tc_tdma u_dma (
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full), .er_nibble(er_nibble),
 	.so_req(1'b0), .so_ack(), .so_rdata(), .so_avail(),
 	.si_req(1'b0), .si_wdata(32'd0), .si_eval(1'b0), .si_ack(), .si_blkend(), .si_avail(),
+	.lp_req(1'b0), .lp_ack(), .lp_rdata(), .lp_avail(),
 	.dd_req(1'b0), .dd_we(1'b0), .dd_wdata(8'd0), .dd_ack(), .dd_rdata(), .dd_avail(), .dd_blkend(),
 	.int_scsi_dma(), .int_snd_out_dma(), .int_snd_in_dma(), .int_printer_dma(),
 	.int_dsp_dma(), .int_en_tx_dma(int_en_tx_dma), .int_en_rx_dma(int_en_rx_dma)
