@@ -258,9 +258,9 @@ assign LED_DISK = {1'b0, sd_busy | sd_ack_v[4] | sd_ack_v[6]};
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
-localparam CLK_SYS_HZ = 26000000;   // rtl/pll/pll_0002.v outclk_0
+localparam CLK_SYS_HZ = 28000000;   // rtl/pll/pll_0002.v outclk_0
 
-wire clk_sys, clk_ram, clk_cpu, pll_locked;
+wire clk_sys, clk_ram, clk_ram_ph, clk_cpu, pll_locked;
 pll pll
 (
 	.refclk(CLK_50M),
@@ -268,6 +268,7 @@ pll pll
 	.outclk_0(clk_sys),
 	.outclk_1(clk_ram),
 	.outclk_2(clk_cpu),
+	.outclk_3(clk_ram_ph),
 	.locked(pll_locked)
 );
 
@@ -663,6 +664,7 @@ tc_memsys #(.RAM_HZ(3 * CLK_SYS_HZ)) memsys
 (
 	.clk_sys(clk_sys),
 	.clk_ram(clk_ram),
+	.clk_ram_ph(clk_ram_ph),
 	.clk_vid(clk_vid),
 	.reset(reset),
 	.reset_vid(vrst),

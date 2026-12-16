@@ -313,6 +313,7 @@ tc_memsys memsys
 (
 	.clk_sys(clk_sys),
 	.clk_ram(clk_ram),
+	.clk_ram_ph(clk_ram),
 	.clk_vid(clk_vid),
 	.reset(reset),
 	.reset_vid(sdram_init),

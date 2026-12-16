@@ -19,6 +19,10 @@ module  pll_0002(
 	// clock with aligned edges (next_ap68040 runs its bus on every other edge).
 	output wire outclk_2,
 
+	// interface 'outclk3' -- phase-shifted SDRAM pin clock (-3720 ps = -25 VCO
+	// taps @ 840 MHz), driving SDRAM_CLK through altddio_out (datain_h=1, l=0).
+	output wire outclk_3,
+
 	// interface 'locked'
 	output wire locked
 );
@@ -27,18 +31,18 @@ module  pll_0002(
 		.fractional_vco_multiplier("false"),
 		.reference_clock_frequency("50.0 MHz"),
 		.operation_mode("direct"),
-		.number_of_clocks(3),
-		.output_clock_frequency0("26.000000 MHz"),
+		.number_of_clocks(4),
+		.output_clock_frequency0("28.000000 MHz"),
 		.phase_shift0("0 ps"),
 		.duty_cycle0(50),
-		.output_clock_frequency1("78.000000 MHz"),
+		.output_clock_frequency1("84.000000 MHz"),
 		.phase_shift1("0 ps"),
 		.duty_cycle1(50),
-		.output_clock_frequency2("52.000000 MHz"),
+		.output_clock_frequency2("56.000000 MHz"),
 		.phase_shift2("0 ps"),
 		.duty_cycle2(50),
-		.output_clock_frequency3("0 MHz"),
-		.phase_shift3("0 ps"),
+		.output_clock_frequency3("84.000000 MHz"),
+		.phase_shift3("-3720 ps"),
 		.duty_cycle3(50),
 		.output_clock_frequency4("0 MHz"),
 		.phase_shift4("0 ps"),
@@ -86,7 +90,7 @@ module  pll_0002(
 		.pll_subtype("General")
 	) altera_pll_i (
 		.rst	(rst),
-		.outclk	({outclk_2, outclk_1, outclk_0}),
+		.outclk	({outclk_3, outclk_2, outclk_1, outclk_0}),
 		.locked	(locked),
 		.fboutclk	( ),
 		.fbclk	(1'b0),
