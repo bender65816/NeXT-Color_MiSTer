@@ -54,7 +54,7 @@ module sdram_beat32
 	input             init,          // hold the controller in its power-up sequence
 	input             clk_sys,
 	input             clk_ram,       // 3x clk_sys, same PLL, phase aligned
-	input             clk_ram_ph,    // 3x clk_sys, -3.72 ns phase-shifted SDRAM_CLK
+	input             clk_ram_ph,    // 3x clk_sys, +2.98 ns phase-shifted SDRAM_CLK
 
 	// beat port (clk_sys)
 	input             req,
