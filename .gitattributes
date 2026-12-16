@@ -41,6 +41,8 @@
 *.adf         binary
 *.rom         binary
 *.nvr         binary
+*.rbf         binary
+releases/MiSTer binary
 *.BIN         binary
 *.tgz         binary
 *.gz          binary
