@@ -146,7 +146,8 @@ module tc_scsi #(
 	// sd_hold is high
 	output            sd_busy,
 	input             sd_hold,
-	output reg        cd_fwd_stb,    // one clock: a CD transport command was forwarded
+	output reg        cd_fwd_stb,
+	output reg        cd_stop_stb,
 	// the 82077 floppy's share of this channel (rtl/next_floppy.sv, as
 	// next_scsi.sv's flp_* ports): see "FLOPPY" below
 	input             flp_select,    // CTRL_82077: the channel belongs to the floppy
@@ -305,7 +306,7 @@ reg [31:0] sense_info [0:N_UNITS-1];
 reg  [2:0] t_lun;
 
 reg [31:0] lba;
-reg [15:0] blockcounter;
+reg [31:0] blockcounter;
 
 //----------------------------------------------------------------------------
 // ESP side of the SCSI DMA channel.  The channel registers, the window
@@ -817,6 +818,7 @@ task automatic hard_reset;
 		sd_read_owned <= 0;
 		win_act <= 0;
 		msel <= 0;
+		cd_stop_stb <= 1'b1;
 		fmt_hdr <= 0; msel_chk <= 0;
 		// ESPCTRL_RESET resets the NCR53C90 chip only, not the shared TDMA
 		// channel buffer, an active/queued ESPCTRL_FLUSH pump, or an in-flight
@@ -892,7 +894,7 @@ task automatic sink_consume;
 			if (sink_left <= 16'd1) begin
 				if (blockcounter != 0) begin
 					sink_left <= 16'd512;
-					blockcounter <= blockcounter - 16'd1;
+					blockcounter <= blockcounter - 32'd1;
 				end
 				else begin
 					do_sink <= 0;
@@ -962,6 +964,7 @@ task automatic message_receive;
 			else if (v == 8'h06 || v == 8'h0C) begin
 				abort_cmd = 1;
 				if (v == 8'h0C) begin
+					if (t_is_cd) cd_stop_stb <= 1'b1;
 					sn_we       = 1'b1;
 					sn_code     = SC_NO_ERROR;
 					sn_val      = 1'b0;
@@ -1097,6 +1100,7 @@ task automatic start_command;
 				sd_read_owned <= 0;
 				win_act <= 0;
 				msel <= 0;
+				cd_stop_stb <= 1'b1;
 				do_sink <= 0; fmt_hdr <= 0; msel_chk <= 0;
 				if (!configuration[6]) begin         // !CFG1_RESREPT
 					intstatus <= INTR_RST;
@@ -1312,7 +1316,7 @@ always @(posedge clk) begin
 		fill_idx <= 0;
 		win_lba <= 0; win_alloc <= 0; win_len <= 0; win_act <= 0;
 		sd_abort_wait <= 0;
-		msel <= 0; fwd_ret <= FWD_IDLE; cd_fwd_stb <= 0;
+		msel <= 0; fwd_ret <= FWD_IDLE; cd_fwd_stb <= 0; cd_stop_stb <= 0;
 		do_sink <= 0; fmt_hdr <= 0; msel_chk <= 0; msel_ten <= 0;
 		sink_idx <= 0; sink_b2 <= 0; sink_left <= 0;
 		msel_bd_rem <= 0; msel_bd_idx <= 0; msel_blen_bad <= 0;
@@ -1349,6 +1353,7 @@ always @(posedge clk) begin
 		eng_we <= 0;
 		flp_done <= 0;
 		cd_fwd_stb <= 0;
+		cd_stop_stb <= 0;
 		ack <= 0;
 		if (sd_abort_wait && !sd_ack_in) sd_abort_wait <= 0;
 		// the response length rides in the block's last two bytes
@@ -1514,9 +1519,11 @@ always @(posedge clk) begin
 							set_sense_noinfo(SC_NO_ERROR);
 							xst <= X_WIN_GO;
 						end
-						8'h08, 8'h28: begin  // READ (6) / READ (10)
+						8'h08, 8'h28, 8'hA8: begin // READ (6) / READ (10) / READ (12)
+							if (t_is_cd) cd_stop_stb <= 1'b1;
 							lba <= cdb_lba;
-							blockcounter <= (cdb0 == 8'h08) ? cnt6 : cnt10;
+							blockcounter <= (cdb0 == 8'h08) ? {16'd0, cnt6} :
+							                (cdb0 == 8'h28) ? {16'd0, cnt10} : {cdb6, cdb7, cdb8, cdb9};
 							buf_disk <= 1;
 							buf_pos <= 0;
 							buf_limit <= 0;
@@ -1525,9 +1532,10 @@ always @(posedge clk) begin
 							phase <= PHASE_DI;
 							read_sector(2'd0);
 						end
-						8'h0A, 8'h2A, 8'h2E: begin  // WRITE (6) / WRITE (10) / WRITE AND VERIFY (10)
+						8'h0A, 8'h2A, 8'h2E, 8'hAA: begin // WRITE (6) / WRITE (10) / WRITE AND VERIFY (10) / WRITE (12)
 							lba <= cdb_lba;
-							blockcounter <= (cdb0 == 8'h0A) ? cnt6 : cnt10;
+							blockcounter <= (cdb0 == 8'h0A)  ? {16'd0, cnt6} :
+							                (cdb0 != 8'hAA) ? {16'd0, cnt10} : {cdb6, cdb7, cdb8, cdb9};
 							if (disk_ro || t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
 								set_sense_noinfo(t_is_cd ? SC_INVALID_CMD : SC_WRITE_PROTECT);
@@ -1538,7 +1546,8 @@ always @(posedge clk) begin
 								set_sense_noinfo(SC_NO_ERROR);
 								buf_disk <= 1;
 								buf_pos <= 0;
-								if (cdb0 != 8'h0A && cnt10 == 0) begin
+								if ((cdb0 == 8'hAA) ? ({cdb6, cdb7, cdb8, cdb9} == 32'd0) :
+								                      (cdb0 != 8'h0A && cnt10 == 16'd0)) begin
 									buf_limit <= 0;
 									phase <= PHASE_ST;
 								end
@@ -1778,7 +1787,7 @@ always @(posedge clk) begin
 								fmt_hdr <= 0;
 								msel_chk <= 0;
 								sink_left <= 16'd512;
-								blockcounter <= v_cnt - 16'd1;
+								blockcounter <= {16'd0, v_cnt - 16'd1};
 								phase <= PHASE_DO;
 							end
 							else begin
@@ -2022,7 +2031,7 @@ always @(posedge clk) begin
 				set_sense_noinfo(SC_NO_ERROR);
 				lba <= lba + 1'd1;
 				blockcounter <= blockcounter - 1'd1;
-				if (blockcounter == 16'd1) phase <= PHASE_ST;
+				if (blockcounter == 32'd1) phase <= PHASE_ST;
 				// The controller FIFO always precedes external-DMA residual
 				// bytes, and MODE_DMA is sampled live at every I/O event.
 				xst <= pad_mode ? X_DO_CHK :

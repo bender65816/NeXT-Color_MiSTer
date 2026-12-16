@@ -634,7 +634,7 @@ wire [31:0] ch_wdata, ch_rdata;
 wire        ch_enable, ch_dev2m, ch_room, ch_at_limit, ch_bufreset;
 wire  [3:0] ch_bufofs;
 
-wire        et_req, et_ack, et_err, et_enable, et_room, et_done;   // tc_enet <-> Ethernet TX channel
+wire        et_req, et_ack, et_err, et_enable, et_room, et_eop, et_done;
 wire [31:0] et_rdata;
 wire  [2:0] et_n;
 wire        er_req, er_ack, er_err, er_enable, er_room, er_eof, er_full;   // ... RX channel
@@ -654,7 +654,7 @@ tc_tdma dma (
 	.sc_enable(ch_enable), .sc_dev2m(ch_dev2m), .sc_room(ch_room), .sc_at_limit(ch_at_limit),
 	.sc_bufreset(ch_bufreset), .sc_bufofs(ch_bufofs),
 	.et_req(et_req), .et_ack(et_ack), .et_rdata(et_rdata), .et_n(et_n), .et_err(et_err),
-	.et_enable(et_enable), .et_room(et_room), .et_done(et_done),
+	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
 	.er_nibble(er_nibble),
@@ -672,7 +672,7 @@ tc_tdma dma (
 // rtl/tc_scsi.sv, sharing slot 3 (CD-ROM) with next_cd_audio below.
 wire  [2:0] scsi_sd_unit;
 wire [31:0] scsi_sd_lba, ca_lba;
-wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb;
+wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb, cd_stop_stb;
 wire  [5:0] ca_blk_cnt;
 reg         cd_mounted = 1'b0;
 always @(posedge clk) if (img_mounted[3]) cd_mounted <= (img_size != 64'd0);
@@ -696,7 +696,8 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) esp (
 	.img_mounted(img_mounted), .img_readonly(img_readonly), .img_size(img_size),
 	.sd_unit(scsi_sd_unit), .sd_lba(scsi_sd_lba), .sd_rd(scsi_sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
-	.sd_buff_wr(sd_buff_wr), .sd_busy(scsi_sd_busy), .sd_hold(ca_req | ca_act), .cd_fwd_stb(cd_fwd_stb),
+	.sd_buff_wr(sd_buff_wr), .sd_busy(scsi_sd_busy), .sd_hold(ca_req | ca_act),
+	.cd_fwd_stb(cd_fwd_stb), .cd_stop_stb(cd_stop_stb),
 	.flp_select(flp_select), .flp_req(flp_req), .flp_wr(flp_wr), .flp_len(flp_len),
 	.flp_addr(flp_addr), .flp_bwe(flp_bwe), .flp_bwdata(flp_bwdata), .flp_bq(flp_bq),
 	.flp_done(flp_done)
@@ -704,7 +705,7 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) esp (
 
 next_cd_audio #(.CLK_HZ(CLK_HZ)) cd_audio (
 	.clk(clk), .rst(dev_rst),
-	.mounted(cd_mounted), .fwd_stb(cd_fwd_stb), .stop_stb(1'b0),
+	.mounted(cd_mounted), .fwd_stb(cd_fwd_stb), .stop_stb(cd_stop_stb),
 	.scsi_busy(scsi_sd_busy),
 	.ch_req(ca_req), .ch_act(ca_act),
 	.io_rd(ca_rd), .io_lba(ca_lba), .io_blk_cnt(ca_blk_cnt), .io_ack(sd_ack),
@@ -738,13 +739,14 @@ next_enet_bridge #(.CLK_HZ(CLK_HZ)) enet_bridge (
 	.m_req(br_m_req), .m_we(br_m_we), .m_addr(br_m_addr), .m_wdata(br_m_wdata),
 	.m_rdata(enet_m_rdata), .m_ack(br_m_ack)
 );
+wire        enet_berr;
 tc_enet enet (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && io_dev == D_ENET && !io_tmc), .we(io_we),
 	.addr(io_addr[3:2]), .be(io_be), .wdata(io_wdata),
-	.rdata(enet_rdata), .ack(enet_ack),
+	.rdata(enet_rdata), .ack(enet_ack), .berr(enet_berr),
 	.et_req(et_req), .et_ack(et_ack), .et_rdata(et_rdata), .et_n(et_n), .et_err(et_err),
-	.et_enable(et_enable), .et_room(et_room), .et_done(et_done),
+	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
 	.er_nibble(er_nibble),
@@ -923,7 +925,7 @@ wire [31:0] io_rdata = ({32{tmc_ack}}  & tmc_rdata)  | ({32{scr_ack}}  & scr_rda
                        ({32{dma_ack}}  & dma_rdata)  | ({32{enet_ack}} & enet_rdata) |
                        ({32{esp_ack}}  & esp_rdata)  | ({32{scc_ack}}  & scc_rdata)  |
                        ({32{flp_ack}}  & flp_rdata)  | ({32{dsp_ack}}  & dsp_rdata);
-wire        io_berr  = tmc_ack && tmc_berr;
+wire        io_berr  = (tmc_ack && tmc_berr) || (enet_ack && enet_berr);
 
 //----------------------------------------------------------------------------
 // Beat service: arbitrate CPU vs table walker, decode, dispatch
