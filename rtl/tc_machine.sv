@@ -98,8 +98,10 @@ module tc_machine
 	input             osd_power,          // OSD P1 buttons: one-cycle pulses
 	input             osd_nmi,
 	input      [32:0] timestamp,
-	input             pot_on,             // NVRAM default: power-on test
-	input      [95:0] boot_cmd,           // NVRAM default: boot command
+	input             pot_on,
+	input             verbose_pot,
+	input      [47:0] rom_mac,
+	input      [95:0] boot_cmd,
 	// persistent NVRAM load/save port (HPS SD slot 6, clk domain)
 	input             nv_present,
 	input             nv_load_start,
@@ -496,7 +498,7 @@ tc_scr #(.CLK_HZ(CLK_HZ)) scr (
 	.stb(io_stb && (io_dev == D_SCR1 || io_dev == D_SCR2) && !io_tmc), .we(io_we),
 	.sel_scr2(io_dev == D_SCR2), .be(io_be), .wdata(io_wdata),
 	.rdata(scr_rdata), .ack(scr_ack),
-	.timestamp(timestamp), .ram_cfg(ram_cfg), .pot_on(pot_on), .boot_cmd(boot_cmd),
+	.timestamp(timestamp), .ram_cfg(ram_cfg), .pot_on(pot_on), .verbose_pot(verbose_pot), .rom_mac(rom_mac), .boot_cmd(boot_cmd),
 	.power_key(kms_power_key), .int_power(int_power),
 	.nv_present(nv_present), .nv_load_start(nv_load_start), .nv_load_done(nv_load_done),
 	.nv_wr(nv_wr), .nv_addr(nv_addr), .nv_wdata(nv_wdata), .nv_rdata(nv_rdata), .nv_dirty(nv_dirty),

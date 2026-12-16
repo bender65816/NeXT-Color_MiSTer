@@ -37,8 +37,17 @@ reg         ce = 1'b0, sclk = 1'b0, din = 1'b0;
 reg  [32:0] ts = 33'd0, ts2 = 33'd0;
 reg   [1:0] ram_cfg = 2'd1;
 reg         pot_on = 1'b1;
+reg         verbose_pot = 1'b0;
+reg  [47:0] rom_mac = 48'd0;
 reg  [95:0] boot_cmd = 96'd0;
 reg         power_key = 1'b0;
+reg         nv_present = 1'b0, nv_load_start = 1'b0, nv_load_done = 1'b0, nv_wr = 1'b0;
+reg   [5:0] nv_addr = 6'd0;
+reg   [7:0] nv_wdata = 8'd0;
+wire  [7:0] nv_rdata;
+wire        nv_dirty;
+integer     nv_dirty_cnt = 0;
+always @(posedge clk) if (nv_dirty) nv_dirty_cnt <= nv_dirty_cnt + 1;
 
 wire        dout, drive, pint, dout2, drive2, pint2;
 wire  [7:0] dbg, dbg2;
@@ -46,17 +55,17 @@ wire  [7:0] dbg, dbg2;
 tc_mccs1850 #(.CLK_HZ(CLK_HZ)) dut (
 	.clk(clk), .reset(reset), .config_reset(config_reset),
 	.rtc_ce(ce), .rtc_clk(sclk), .rtc_din(din), .rtc_dout(dout), .rtc_drive(drive),
-	.timestamp(ts), .ram_cfg(ram_cfg), .pot_on(pot_on), .boot_cmd(boot_cmd),
+	.timestamp(ts), .ram_cfg(ram_cfg), .pot_on(pot_on), .verbose_pot(verbose_pot), .rom_mac(rom_mac), .boot_cmd(boot_cmd),
 	.power_key(power_key), .power_int(pint),
-	.nv_present(1'b0), .nv_load_start(1'b0), .nv_load_done(1'b0),
-	.nv_wr(1'b0), .nv_addr(6'd0), .nv_wdata(8'd0), .nv_rdata(), .nv_dirty(),
+	.nv_present(nv_present), .nv_load_start(nv_load_start), .nv_load_done(nv_load_done),
+	.nv_wr(nv_wr), .nv_addr(nv_addr), .nv_wdata(nv_wdata), .nv_rdata(nv_rdata), .nv_dirty(nv_dirty),
 	.dbg_last_reg(dbg)
 );
 
 tc_mccs1850 #(.CLK_HZ(CLK_HZ)) dut2 (
 	.clk(clk), .reset(reset), .config_reset(1'b0),
 	.rtc_ce(ce), .rtc_clk(sclk), .rtc_din(din), .rtc_dout(dout2), .rtc_drive(drive2),
-	.timestamp(ts2), .ram_cfg(2'd0), .pot_on(1'b0), .boot_cmd(96'd0),
+	.timestamp(ts2), .ram_cfg(2'd0), .pot_on(1'b0), .verbose_pot(1'b0), .rom_mac(48'd0), .boot_cmd(96'd0),
 	.power_key(1'b0), .power_int(pint2),
 	.nv_present(1'b0), .nv_load_start(1'b0), .nv_load_done(1'b0),
 	.nv_wr(1'b0), .nv_addr(6'd0), .nv_wdata(8'd0), .nv_rdata(), .nv_dirty(),
@@ -265,9 +274,15 @@ task automatic build_expected(input [1:0] cfg, input pot, input [95:0] bc);
 		w = 16'd0;
 		for (i = 0; i < 4; i = i + 1)
 			w = w | ({13'd0, code[i][2:0]} << (3 * i)) | ({12'd0, code[i] & 4'd8} << (9 + i));
+		exp_img[4]  = rom_mac[47:40];
+		exp_img[5]  = rom_mac[39:32];
+		exp_img[6]  = rom_mac[31:24];
+		exp_img[7]  = rom_mac[23:16];
+		exp_img[8]  = rom_mac[15:8];
+		exp_img[9]  = rom_mac[7:0];
 		exp_img[10] = w[15:8];
 		exp_img[11] = w[7:0];
-		exp_img[14] = pot ? 8'h11 : 8'h00;
+		exp_img[14] = (pot ? 8'h11 : 8'h00) | (verbose_pot ? 8'h08 : 8'h00);
 		exp_img[17] = 8'hA0;
 		for (i = 0; i < 12; i = i + 1) exp_img[18 + i] = bc[95 - 8 * i -: 8];
 		s = 32'd0;
@@ -636,6 +651,46 @@ initial begin
 	end
 	scr2(1'b0, 1'b0, 1'b0);
 	in_rd_data = 1'b0;
+
+	$display("(8) verbose_pot, rom_mac default NVRAM, and blank .nvr auto-init + nv_dirty");
+	ram_cfg = 2'd1; pot_on = 1'b1; verbose_pot = 1'b1;
+	rom_mac = 48'h00_00_0F_12_34_56;
+	boot_cmd = {"sd", 80'd0};
+	do_config_reset;
+	check_image(2'd1, 1'b1, boot_cmd, "verbose+mac pot1");
+	expect8(got[14], 8'h19, "verbose POT byte with pot_on=1");
+	expect8(got[4],  8'h00, "MAC[0]");
+	expect8(got[6],  8'h0F, "MAC[2]");
+	expect8(got[9],  8'h56, "MAC[5]");
+
+	pot_on = 1'b0;
+	do_config_reset;
+	check_image(2'd1, 1'b0, boot_cmd, "verbose+mac pot0");
+	expect8(got[14], 8'h08, "verbose POT byte with pot_on=0");
+
+	nv_present = 1'b1;
+	@(posedge clk); nv_load_start <= 1'b1;
+	@(posedge clk); nv_load_start <= 1'b0;
+	for (i = 0; i < 64; i = i + 1) begin
+		@(posedge clk);
+		nv_wr    <= 1'b1;
+		nv_addr  <= i[5:0];
+		nv_wdata <= 8'h00;
+	end
+	@(posedge clk);
+	nv_wr        <= 1'b0;
+	nv_load_done <= 1'b1;
+	k = nv_dirty_cnt;
+	@(posedge clk);
+	nv_load_done <= 1'b0;
+	wait_clks(70);
+	expect32(32'(nv_dirty_cnt - k), 32'd1, "blank .nvr auto-init pulses nv_dirty once");
+	check_image(2'd1, 1'b0, boot_cmd, "blank .nvr auto-initialized");
+	rtc_write(8'h12, 8'h65);
+	rtc_write(8'h13, 8'h6E);
+	do_config_reset;
+	rtc_read(8'h12, v); expect8(v, 8'h65, "initialized .nvr survives config_reset");
+	nv_present = 1'b0;
 
 	//------------------------------------------------------------
 	if (errors == 0) begin

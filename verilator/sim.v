@@ -202,6 +202,8 @@ tc_machine machine
 	.osd_nmi(1'b0),
 	.timestamp(timestamp),
 	.pot_on(pot_on),
+	.verbose_pot(1'b0),
+	.rom_mac(48'h00000F_123456),
 	.boot_cmd(boot_cmd),
 	.nv_present(1'b0),
 	.nv_load_start(1'b0),
