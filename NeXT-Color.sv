@@ -146,6 +146,7 @@ localparam CONF_STR = {
 	"P5O[8:6],Boot device,SCSI disk,Prompt,Network,Floppy;",
 	"P5O[5],Self test,On,Off;",
 	"P5O[15],DSP memory,24KB,96KB;",
+	"P5O[19:18],Laser Printer,Letter,A4,Off;",
 	"P5-;",
 	"P5SC6,NVRBINRAM,NVRAM;",
 	"P5R[13],Save NVRAM;",
@@ -511,6 +512,8 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.config_reset(config_reset),
 	.ram_cfg(ram_cfg),
 	.dsp_ram96(cfg[15]),
+	.printer_en(status[19:18] != 2'd2),
+	.printer_a4(status[19:18] == 2'd1),
 
 	.mem_req(mem_req),
 	.mem_write(mem_write),

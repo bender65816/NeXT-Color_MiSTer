@@ -163,6 +163,8 @@ tc_machine machine
 	.config_reset(config_reset),
 	.ram_cfg(ram_cfg),
 	.dsp_ram96(1'b0),
+	.printer_en(1'b1),
+	.printer_a4(1'b0),
 
 	.mem_req(mem_req),
 	.mem_write(mem_write),

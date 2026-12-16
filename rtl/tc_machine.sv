@@ -54,6 +54,8 @@ module tc_machine
 	//   0 = 64 MB (2 x 32)  1 = 128 MB (4 x 32)  2 = 16 MB (2 x 8)  3 = 32 MB (1 x 32)
 	input   [1:0] ram_cfg,
 	input         dsp_ram96,              // 0 = 24 KB (8K words), 1 = 96 KB (32K words) DSP SRAM
+	input         printer_en,             // 1 = virtual NeXT Laser Printer online, 0 = off
+	input         printer_a4,             // 0 = US Letter, 1 = A4 cassette
 
 	// platform memory beat port
 	output            mem_req,
@@ -252,12 +254,13 @@ endfunction
 
 // Device page table (Previous ioMemTabTurbo.c, address masks in comments).
 // o = offset in the 128 KB page, longword granular.
-localparam [3:0] D_NONE = 4'd0, D_DMA = 4'd1, D_ENET = 4'd2, D_INTS = 4'd3,
-                 D_INTM = 4'd4, D_ZERO = 4'd5, D_SCR1 = 4'd6, D_SCR2 = 4'd7,
-                 D_KMS = 4'd8, D_ESP = 4'd9, D_FLP = 4'd10, D_HCLK = 4'd11,
-                 D_SCC = 4'd12, D_EVC = 4'd13, D_DAC = 4'd14, D_DSP = 4'd15;
+localparam [4:0] D_NONE = 5'd0,  D_DMA  = 5'd1,  D_ENET = 5'd2,  D_INTS = 5'd3,
+                 D_INTM = 5'd4,  D_ZERO = 5'd5,  D_SCR1 = 5'd6,  D_SCR2 = 5'd7,
+                 D_KMS  = 5'd8,  D_ESP  = 5'd9,  D_FLP  = 5'd10, D_HCLK = 5'd11,
+                 D_SCC  = 5'd12, D_EVC  = 5'd13, D_DAC  = 5'd14, D_DSP  = 5'd15,
+                 D_PRN  = 5'd16;
 
-function [3:0] dev_decode;
+function [4:0] dev_decode;
 	input [16:2] o;
 	reg [16:0] a;
 	reg [16:0] m1e;   // a & $1EFFF (DMA: bit 12 ignored)
@@ -282,7 +285,7 @@ function [3:0] dev_decode;
 		else if ((a & 17'h1F000) == 17'h0C000)                                    dev_decode = D_SCR1;  // $1F803 (C000, C800)
 		else if ((a & 17'h1F000) == 17'h0D000)                                    dev_decode = D_SCR2;  // $1F003
 		else if ((a & 17'h1F000) == 17'h0E000)                                    dev_decode = D_KMS;   // $1F00F
-		else if ((a & 17'h1F000) == 17'h0F000 && (a & 17'h0000F) <= 17'h4)        dev_decode = D_ZERO;  // printer
+		else if ((a & 17'h1F000) == 17'h0F000 && (a & 17'h0000F) <= 17'h4)        dev_decode = D_PRN;   // printer $1F00F
 		else if ((a & 17'h1E003) == 17'h10000)                                    dev_decode = D_ZERO;  // brightness
 		else if ((a & 17'h1E000) == 17'h12000)                                    dev_decode = D_ZERO;  // GPIO: $02112004 reads 0 (HS 14)
 		else if ((a & 17'h1E1F0) == 17'h14000 || (a & 17'h1E1FC) == 17'h14020)    dev_decode = D_ESP;   // $1E1FF
@@ -434,7 +437,7 @@ reg         io_we;
 reg  [16:2] io_addr;          // offset in the device page / TMC window
 reg   [3:0] io_be;
 reg  [31:0] io_wdata;
-reg   [3:0] io_dev;
+reg   [4:0] io_dev;
 reg         io_tmc;           // the access is in the TMC window
 
 wire dev_rst = !nreset;
@@ -444,12 +447,14 @@ wire        int_snd_ovrun;
 wire        int_dsp;                   // INT_DSP_L4 (tc_dsp)
 wire        so_req, so_ack, so_avail;  // tc_kms <-> tc_tdma sound out channel
 wire [31:0] so_rdata;
+wire        lp_req, lp_ack, lp_avail;  // tc_printer <-> tc_tdma printer channel
+wire [31:0] lp_rdata;
 wire        dd_req, dd_we, dd_ack, dd_avail, dd_blkend;   // tc_dsp <-> tc_tdma DSP channel
 wire  [7:0] dd_wdata, dd_rdata;
 
 // interrupt sources (levels), Previous sysReg.h bit names (includes/sysReg.h:24-55)
 wire        int_power, int_keymouse, int_timer, int_video, int_tmc_nmi, int_kms_nmi;
-wire        int_scc;
+wire        int_scc, int_printer;
 wire        int_scsi, int_scsi_dma, int_snd_out_dma, int_snd_in_dma, int_printer_dma,
             int_dsp_dma, int_en_tx_dma, int_en_rx_dma, int_en_tx, int_en_rx;
 // the floppy (next_floppy, below) and its share of the SCSI DMA channel
@@ -477,7 +482,7 @@ wire [31:0] int_src = {int_tmc_nmi | int_kms_nmi,  // 31 INT_NMI
                        int_dsp,                    // 14 INT_DSP_L4 (tc_dsp: HREQ / TXD)
                        int_video,                  // 13 INT_DISK = TMC video / ADB
                        int_scsi,                   // 12 INT_SCSI (tc_scsi: ENABLE_INT & STAT_INT)
-                       1'b0,                       // 11 INT_PRINTER
+                       int_printer,                // 11 INT_PRINTER (tc_printer: LP_INT)
                        int_en_tx,                  // 10 INT_EN_TX (tc_enet TX status & mask)
                        int_en_rx,                  // 9 INT_EN_RX (tc_enet RX status & mask)
                        int_snd_ovrun,              // 8 INT_SOUND_OVRUN (tc_kms sound out underrun)
@@ -625,6 +630,7 @@ tc_tdma dma (
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
 	.si_req(si_req), .si_wdata(si_wdata), .si_eval(si_eval),
 	.si_ack(si_ack), .si_blkend(si_blkend), .si_avail(si_avail),
+	.lp_req(lp_req), .lp_ack(lp_ack), .lp_rdata(lp_rdata), .lp_avail(lp_avail),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
 	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend),
 	.int_scsi_dma(int_scsi_dma), .int_snd_out_dma(int_snd_out_dma),
@@ -873,16 +879,29 @@ always @(posedge clk) begin
 	if (dev_rst) fc_rem <= 4'b0000;
 end
 
+wire [31:0] prn_rdata;  wire prn_ack;
+tc_printer prn (
+	.clk(clk), .reset(dev_rst),
+	.stb(io_stb && io_dev == D_PRN && !io_tmc), .we(io_we),
+	.addr2(io_addr[2]), .be(io_be), .wdata(io_wdata),
+	.rdata(prn_rdata), .ack(prn_ack),
+	.printer_en(printer_en), .paper_a4(printer_a4),
+	.int_printer(int_printer),
+	.lp_req(lp_req), .lp_ack(lp_ack), .lp_rdata(lp_rdata), .lp_avail(lp_avail)
+);
+
 // Only one addressed I/O device pulses *_ack per io_stb transaction (zero_ack
 // drives 0), so a flat AND-OR tree replaces a 12-level priority mux cascade.
 wire        io_ack   = tmc_ack | scr_ack | intc_ack | tim_ack | dac_ack | kms_ack |
-                       dma_ack | enet_ack | esp_ack | scc_ack | flp_ack | dsp_ack | zero_ack;
+                       dma_ack | enet_ack | esp_ack | scc_ack | flp_ack | dsp_ack |
+                       prn_ack | zero_ack;
 wire [31:0] io_rdata = ({32{tmc_ack}}  & tmc_rdata)  | ({32{scr_ack}}  & scr_rdata)  |
                        ({32{intc_ack}} & intc_rdata) | ({32{tim_ack}}  & tim_rdata)  |
                        ({32{dac_ack}}  & dac_rdata)  | ({32{kms_ack}}  & kms_rdata)  |
                        ({32{dma_ack}}  & dma_rdata)  | ({32{enet_ack}} & enet_rdata) |
                        ({32{esp_ack}}  & esp_rdata)  | ({32{scc_ack}}  & scc_rdata)  |
-                       ({32{flp_ack}}  & flp_rdata)  | ({32{dsp_ack}}  & dsp_rdata);
+                       ({32{flp_ack}}  & flp_rdata)  | ({32{dsp_ack}}  & dsp_rdata)  |
+                       ({32{prn_ack}}  & prn_rdata);
 wire        io_berr  = tmc_ack && tmc_berr;
 
 //----------------------------------------------------------------------------
