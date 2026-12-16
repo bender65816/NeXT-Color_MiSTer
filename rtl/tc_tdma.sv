@@ -171,9 +171,10 @@ module tc_tdma
 	output     [31:0] et_rdata,
 	output reg  [2:0] et_n,          // with et_ack: valid bytes from et_rdata[31:24] (1..4)
 	output reg        et_err,        // pulse: bus error, channel stopped
-	output            et_enable,     // CSR ENABLE
-	output            et_room,       // Next < ENADDR(Limit)
-	input             et_done,       // pulse: frame read, dma_enet_interrupt()
+	output            et_enable,
+	output            et_room,
+	output            et_eop,
+	input             et_done,
 
 	// Ethernet receive channel client port (tc_enet er_*): chip -> memory
 	input             er_req,        // level: write er_n bytes of er_wdata at Next
@@ -307,6 +308,7 @@ assign sc_room     = s_lt;
 assign sc_at_limit = s_eq;
 assign et_enable   = c_en[C_ENTX];
 assign et_room     = !t_d[32] && (t_d[31:0] != 32'd0);
+assign et_eop      = t_limit[31];
 assign er_enable   = c_en[C_ENRX];
 assign er_room     = r_next < r_limit;
 // sound out, in longwords (dma.c:701-706): words left = Limit - Next
@@ -498,8 +500,9 @@ localparam [2:0] O_SCSI = 3'd0, O_ENRX = 3'd1, O_ENTX = 3'd2, O_SNDO = 3'd3, O_D
 // one-hot (m_owner selects at most one client per memory read beat), and each
 // client captures its word on its own *_ack strobe (saving 64 FFs).
 reg [31:0] client_rdata;
-reg  [2:0] m_owner;     // whose longword is on the memory master
-reg  [2:0] m_n;         // its byte count (Ethernet)
+reg  [2:0] m_owner;
+reg  [2:0] m_n;
+reg  [1:0] m_ofs;
 
 assign sc_rdata = client_rdata;
 assign et_rdata = client_rdata;
@@ -521,9 +524,8 @@ assign dma_ss_ch = m_req ? ((m_owner == O_DSP)  ? C_DSP    :
                    (sc_eval || eval_pend) ? C_SCSI :
                    (si_eval || si_eval_pend) ? C_SNDIN : C_SCSI;
 
-// the TX frame's bytes left in the longword at Next (Next stays on a
-// longword until the frame's last one)
-wire  [2:0] t_n    = (t_d[31:2] != 30'd0) ? 3'd4 : t_d[2:0];   // only used while Next < end
+wire  [2:0] t_max  = 3'd4 - {1'b0, t_next[1:0]};
+wire  [2:0] t_n    = ({29'd0, t_max} < t_d[31:0]) ? t_max : t_d[2:0];
 
 // dma.c:855-859: without SUPDATE, Next goes back to the start of its burst
 // and, while that is below Limit, on to the next burst
@@ -556,7 +558,7 @@ always @(posedge clk) begin : engine
 		en_rx_saved_limit <= 32'd0;
 		er_nibble <= 4'd0;
 		m_req <= 1'b0; m_we <= 1'b0; m_addr <= 30'd0; m_be <= 4'h0; m_wdata <= 32'd0;
-		m_owner <= O_SCSI; m_n <= 3'd0;
+		m_owner <= O_SCSI; m_n <= 3'd0; m_ofs <= 2'd0;
 		client_rdata <= 32'd0;
 		et_n <= 3'd0;
 		dd_rdata <= 8'd0;
@@ -622,7 +624,7 @@ always @(posedge clk) begin : engine
 				endcase
 			end
 			else if (m_ack) begin
-				client_rdata <= m_rdata;
+				client_rdata <= (m_owner == O_ENTX) ? (m_rdata << {m_ofs, 3'b000}) : m_rdata;
 				case (m_owner)
 				O_SCSI: begin
 					sc_ack <= sc_req && !orphan;
@@ -719,6 +721,7 @@ always @(posedge clk) begin : engine
 			m_be    <= 4'hF;
 			m_wdata <= 32'd0;
 			m_n     <= t_n;
+			m_ofs   <= t_next[1:0];
 		end
 		else if (so_req && !so_ack && so_avail) begin
 			m_req   <= 1'b1;
