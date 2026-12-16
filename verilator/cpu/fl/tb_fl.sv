@@ -53,7 +53,7 @@ int unsigned lb_n = 2;
 reg          lb_ok = 0, lb_wait = 0;
 wire [127:0] lb_data;
 next_ap68040 #(.FPU_REVISION(8'h41), .SNOOP(2), .LINE_BURST(LB)) dut (
-	.clk(clk), .clk_cpu(clk_cpu), .nreset(nreset), .ipl(ipl), .berr(1'b0),
+	.clk(clk), .clk_cpu(clk_cpu), .nreset(nreset), .post_ram_en(4'b1111), .ipl(ipl), .berr(1'b0),
 	.bus_req(bus_req), .bus_write(bus_write), .bus_instr(bus_instr), .bus_size(bus_size),
 	.bus_addr(bus_addr), .bus_wdata(bus_wdata), .bus_fc(bus_fc), .bus_ack(bus_ack), .bus_rdata(bus_rdata),
 	.lb_ok(lb_ok && !bbusy && !bus_ack && bus_addr[31:24] == 8'h04), .lb_wait(lb_wait), .lb_data(lb_data),
