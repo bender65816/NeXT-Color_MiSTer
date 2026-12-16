@@ -155,8 +155,16 @@ module tc_machine
 	// and the MT32-pi
 	output            scc_txd_a,
 	input             scc_rxd_a,
+	input             scc_cts_a_n,
+	input             scc_dcd_a_n,
+	output            scc_rts_a_n,
+	output            scc_dtr_a_n,
 	output            scc_txd_b,
 	input             scc_rxd_b,
+	input             scc_cts_b_n,
+	input             scc_dcd_b_n,
+	output            scc_rts_b_n,
+	output            scc_dtr_b_n,
 
 	output            led,
 	output            reset_req,          // KMS magic reset: the top resets the machine
@@ -792,7 +800,11 @@ tc_scc #(.CLK_HZ(CLK_HZ)) scc (
 	.stb(io_stb && io_dev == D_SCC && !io_tmc), .we(io_we),
 	.a2(io_addr[2]), .be(io_be), .wdata(io_wdata),
 	.rdata(scc_rdata), .ack(scc_ack),
-	.irq(int_scc), .txd_a(scc_txd_a), .rxd_a(scc_rxd_a), .txd_b(scc_txd_b), .rxd_b(scc_rxd_b));
+	.irq(int_scc),
+	.txd_a(scc_txd_a), .rxd_a(scc_rxd_a),
+	.cts_a_n(scc_cts_a_n), .dcd_a_n(scc_dcd_a_n), .rts_a_n(scc_rts_a_n), .dtr_a_n(scc_dtr_a_n),
+	.txd_b(scc_txd_b), .rxd_b(scc_rxd_b),
+	.cts_b_n(scc_cts_b_n), .dcd_b_n(scc_dcd_b_n), .rts_b_n(scc_rts_b_n), .dtr_b_n(scc_dtr_b_n));
 
 // Floppy: the Intel 82077 + the NeXT external control register at
 // $02014100..$02014108 (HS 10; Previous floppy.c, ioMemTabTurbo.c:197-208):

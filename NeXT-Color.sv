@@ -46,7 +46,6 @@ module emu
 
 // ADC_BUS is driven by next_audio_adc below
 // serial ports: see "Serial ports, MT32-pi" below
-assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
 assign VGA_SL = 0;
@@ -170,6 +169,8 @@ localparam CONF_STR = {
 
 // serial ports and the MT32-pi (driven in "Serial ports, MT32-pi" below)
 wire scc_txd_a, scc_rxd_a, scc_txd_b, scc_rxd_b;
+wire scc_cts_a_n, scc_dcd_a_n, scc_rts_a_n, scc_dtr_a_n;
+wire scc_cts_b_n, scc_dcd_b_n, scc_rts_b_n, scc_dtr_b_n;
 wire mt32_newmode, mt32_available;
 reg        mt32_info_req;
 reg  [7:0] mt32_info_disp;
@@ -591,8 +592,16 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 
 	.scc_txd_a(scc_txd_a),
 	.scc_rxd_a(scc_rxd_a),
+	.scc_cts_a_n(scc_cts_a_n),
+	.scc_dcd_a_n(scc_dcd_a_n),
+	.scc_rts_a_n(scc_rts_a_n),
+	.scc_dtr_a_n(scc_dtr_a_n),
 	.scc_txd_b(scc_txd_b),
 	.scc_rxd_b(scc_rxd_b),
+	.scc_cts_b_n(scc_cts_b_n),
+	.scc_dcd_b_n(scc_dcd_b_n),
+	.scc_rts_b_n(scc_rts_b_n),
+	.scc_dtr_b_n(scc_dtr_b_n),
 
 	.led(led),
 	.reset_req(reset_req),
@@ -769,9 +778,15 @@ wire        mt32_midi_rx;
 wire [15:0] mt32_i2s_l, mt32_i2s_r;
 wire  [7:0] mt32_mode, mt32_rom, mt32_sf;
 
-assign UART_TXD  = uart_b ? scc_txd_b : scc_txd_a;
-assign scc_rxd_a = !uart_b ? UART_RXD : (mt32_use && mt32_a)  ? mt32_midi_rx : 1'b1;
-assign scc_rxd_b =  uart_b ? UART_RXD : (mt32_use && !mt32_a) ? mt32_midi_rx : 1'b1;
+assign UART_TXD    = uart_b ? scc_txd_b   : scc_txd_a;
+assign UART_RTS    = uart_b ? scc_rts_b_n : scc_rts_a_n;
+assign UART_DTR    = uart_b ? scc_dtr_b_n : scc_dtr_a_n;
+assign scc_rxd_a   = !uart_b ? UART_RXD : (mt32_use && mt32_a)  ? mt32_midi_rx : 1'b1;
+assign scc_rxd_b   =  uart_b ? UART_RXD : (mt32_use && !mt32_a) ? mt32_midi_rx : 1'b1;
+assign scc_cts_a_n = !uart_b ? UART_CTS : 1'b0;
+assign scc_dcd_a_n = !uart_b ? UART_DSR : 1'b0;
+assign scc_cts_b_n =  uart_b ? UART_CTS : 1'b0;
+assign scc_dcd_b_n =  uart_b ? UART_DSR : 1'b0;
 
 mt32pi mt32pi
 (

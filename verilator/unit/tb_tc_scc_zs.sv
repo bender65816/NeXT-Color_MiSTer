@@ -32,7 +32,9 @@ tc_scc #(.CLK_HZ(CLK_HZ)) dut (
 	.rdata(rdata), .ack(ack),
 	.irq(irq),
 	.txd_a(ch_txd_a), .rxd_a(uart_b ? 1'b1 : rxd_a),
-	.txd_b(ch_txd_b), .rxd_b(uart_b ? rxd_a : 1'b1));
+	.cts_a_n(1'b0), .dcd_a_n(1'b0), .rts_a_n(), .dtr_a_n(),
+	.txd_b(ch_txd_b), .rxd_b(uart_b ? rxd_a : 1'b1),
+	.cts_b_n(1'b0), .dcd_b_n(1'b0), .rts_b_n(), .dtr_b_n());
 
 integer errors = 0;
 

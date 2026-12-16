@@ -318,10 +318,12 @@ wire sclk_b = (BRG_SRC_B != 0) ? sclk : pclk;
 // BRG_SRC_RUNTIME: WR14[1] picks the source at run time, as on the real chip
 // (1 = PCLK via pclk_en, 0 = the channel's RTxC via rtxca_en/rtxcb_en). With
 // strobes instead of clocks the switch is a plain mux, no clock glitch.
-wire sclk_a_en = (BRG_SRC_RUNTIME != 0) ? (wr14_a[1] ? pclk_en : rtxca_en) :
-                 (BRG_SRC_A != 0) ? sclk_en : pclk_en;
-wire sclk_b_en = (BRG_SRC_RUNTIME != 0) ? (wr14_b[1] ? pclk_en : rtxcb_en) :
-                 (BRG_SRC_B != 0) ? sclk_en : pclk_en;
+wire brg_tick_a = (BRG_SRC_RUNTIME != 0) ? (wr14_a[1] ? pclk_en : rtxca_en) : 1'b1;
+wire brg_tick_b = (BRG_SRC_RUNTIME != 0) ? (wr14_b[1] ? pclk_en : rtxcb_en) : 1'b1;
+wire sclk_a_en  = (BRG_SRC_RUNTIME != 0) ? 1'b1 :
+                  (BRG_SRC_A != 0) ? sclk_en : pclk_en;
+wire sclk_b_en  = (BRG_SRC_RUNTIME != 0) ? 1'b1 :
+                  (BRG_SRC_B != 0) ? sclk_en : pclk_en;
 
 reg [1:0] sreset_a_sync, sreset_b_sync;
 always @(posedge clk or negedge reset_n) begin
@@ -552,7 +554,7 @@ always @(posedge clk or negedge sreset_n_a) begin
     end else if (sclk_a_en) if (rst_a_sclk) begin
         brg_counter_a <= 17'd0;
         brg_out_a     <= 1'b0;
-    end else if (brg_enabled_a_s) begin
+    end else if (brg_enabled_a_s && brg_tick_a) begin
         if (brg_counter_a == 17'd0) begin
             brg_counter_a <= brg_reload_a;
             brg_out_a     <= ~brg_out_a;
@@ -569,7 +571,7 @@ always @(posedge clk or negedge sreset_n_b) begin
     end else if (sclk_b_en) if (rst_b_sclk) begin
         brg_counter_b <= 17'd0;
         brg_out_b     <= 1'b0;
-    end else if (brg_enabled_b_s) begin
+    end else if (brg_enabled_b_s && brg_tick_b) begin
         if (brg_counter_b == 17'd0) begin
             brg_counter_b <= brg_reload_b;
             brg_out_b     <= ~brg_out_b;
@@ -578,6 +580,9 @@ always @(posedge clk or negedge sreset_n_b) begin
         end
     end
 end
+
+wire brg_zc_a_pulse = sclk_a_en && !rst_a_sclk && brg_enabled_a_s && brg_tick_a && (brg_counter_a == 17'd0);
+wire brg_zc_b_pulse = sclk_b_en && !rst_b_sclk && brg_enabled_b_s && brg_tick_b && (brg_counter_b == 17'd0);
 
 // BRG edge detection (sclk_a / sclk_b respectively)
 wire brg_rise_a_s = brg_out_a & ~brg_out_a_d;
@@ -605,10 +610,18 @@ wire rtxc_xtal_a_s = (RTXC_XTAL_FULLRATE_A != 0) && wr11_a_s[7]
 wire rtxc_xtal_b_s = (RTXC_XTAL_FULLRATE_B != 0) && wr11_b_s[7]
                      && (wr11_b_s[6:5] == 2'b00) && (wr11_b_s[4:3] == 2'b00);
 
-wire tx_clk_a_s = rtxc_xtal_a_s ? 1'b1 : ((wr11_a_s[4:3] == 2'b10) ? brg_rise_a_s : txca_rise_s);
-wire tx_clk_b_s = rtxc_xtal_b_s ? 1'b1 : ((wr11_b_s[4:3] == 2'b10) ? brg_rise_b_s : txcb_rise_s);
-wire rx_clk_a_s = rtxc_xtal_a_s ? 1'b1 : ((wr11_a_s[6:5] == 2'b10) ? brg_rise_a_s : rxca_rise_s);
-wire rx_clk_b_s = rtxc_xtal_b_s ? 1'b1 : ((wr11_b_s[6:5] == 2'b10) ? brg_rise_b_s : rxcb_rise_s);
+wire tx_clk_a_s = (BRG_SRC_RUNTIME != 0)
+                  ? ((wr11_a_s[4:3] == 2'b00) ? rtxca_en : (wr11_a_s[4:3] == 2'b10) ? brg_rise_a_s : txca_rise_s)
+                  : (rtxc_xtal_a_s ? 1'b1 : ((wr11_a_s[4:3] == 2'b10) ? brg_rise_a_s : txca_rise_s));
+wire tx_clk_b_s = (BRG_SRC_RUNTIME != 0)
+                  ? ((wr11_b_s[4:3] == 2'b00) ? rtxcb_en : (wr11_b_s[4:3] == 2'b10) ? brg_rise_b_s : txcb_rise_s)
+                  : (rtxc_xtal_b_s ? 1'b1 : ((wr11_b_s[4:3] == 2'b10) ? brg_rise_b_s : txcb_rise_s));
+wire rx_clk_a_s = (BRG_SRC_RUNTIME != 0)
+                  ? ((wr11_a_s[6:5] == 2'b00) ? rtxca_en : (wr11_a_s[6:5] == 2'b10) ? brg_rise_a_s : rxca_rise_s)
+                  : (rtxc_xtal_a_s ? 1'b1 : ((wr11_a_s[6:5] == 2'b10) ? brg_rise_a_s : rxca_rise_s));
+wire rx_clk_b_s = (BRG_SRC_RUNTIME != 0)
+                  ? ((wr11_b_s[6:5] == 2'b00) ? rtxcb_en : (wr11_b_s[6:5] == 2'b10) ? brg_rise_b_s : rxcb_rise_s)
+                  : (rtxc_xtal_b_s ? 1'b1 : ((wr11_b_s[6:5] == 2'b10) ? brg_rise_b_s : rxcb_rise_s));
 
 //============================================================================
 // Auto Enables (WR3[5]) - CTS/DCD synchronized into sclk + gating terms
@@ -641,13 +654,11 @@ end
 wire auto_en_a_s = (AUTO_ENABLES_EN != 0) && wr3_a_s[5];
 wire auto_en_b_s = (AUTO_ENABLES_EN != 0) && wr3_b_s[5];
 
-// TX may start a new char when Auto Enables is off, or /CTS is asserted (low)
-wire tx_cts_ok_a_s = ~auto_en_a_s | ~ctsa_s_sync[1];
-wire tx_cts_ok_b_s = ~auto_en_b_s | ~ctsb_s_sync[1];
+wire tx_cts_ok_a_s = ~auto_en_a_s | wr14_a_s[4] | ~ctsa_s_sync[1];
+wire tx_cts_ok_b_s = ~auto_en_b_s | wr14_b_s[4] | ~ctsb_s_sync[1];
 
-// RX may begin a frame when Auto Enables is off, or /DCD is asserted (low)
-wire rx_dcd_ok_a_s = ~auto_en_a_s | ~dcda_s_sync[1];
-wire rx_dcd_ok_b_s = ~auto_en_b_s | ~dcdb_s_sync[1];
+wire rx_dcd_ok_a_s = ~auto_en_a_s | wr14_a_s[4] | ~dcda_s_sync[1];
+wire rx_dcd_ok_b_s = ~auto_en_b_s | wr14_b_s[4] | ~dcdb_s_sync[1];
 
 //============================================================================
 // Character-length helpers
@@ -1144,8 +1155,7 @@ always @(posedge clk or negedge sreset_n_a) begin
                 RX_PARITY: begin
                     rx_sample_cnt_a <= rx_sample_cnt_a + 1'b1;
                     if (rx_sample_cnt_a == rx_bit_sample_a_s) begin
-                        // WR4[1]: 1 = Even parity, 0 = Odd parity (per Z8530 datasheet)
-                        rx_parity_err_a <= (^rx_shift_a ^ rx_data_a_s) == wr4_a_s[1];
+                        if ((^rx_shift_a ^ rx_data_a_s) == wr4_a_s[1]) rx_parity_err_a <= 1'b1;
                         rx_sample_cnt_a <= 6'd0;
                         rx_state_a      <= RX_STOP;
                     end
@@ -1154,7 +1164,7 @@ always @(posedge clk or negedge sreset_n_a) begin
                 RX_STOP: begin
                     rx_sample_cnt_a <= rx_sample_cnt_a + 1'b1;
                     if (rx_sample_cnt_a == rx_bit_sample_a_s) begin
-                        rx_framing_err_a <= (rx_data_a_s != 1'b1);
+                        if (rx_data_a_s != 1'b1) rx_framing_err_a <= 1'b1;
                         if (!rx_fifo_wfull_a) begin
                             rx_fifo_wdata_a_s <= rx_shift_a >> (8 - rx_char_bits_a_s);
                             rx_fifo_wen_a_s   <= 1'b1;
@@ -1252,8 +1262,7 @@ always @(posedge clk or negedge sreset_n_b) begin
                 RX_PARITY: begin
                     rx_sample_cnt_b <= rx_sample_cnt_b + 1'b1;
                     if (rx_sample_cnt_b == rx_bit_sample_b_s) begin
-                        // WR4[1]: 1 = Even parity, 0 = Odd parity (per Z8530 datasheet)
-                        rx_parity_err_b <= (^rx_shift_b ^ rx_data_b_s) == wr4_b_s[1];
+                        if ((^rx_shift_b ^ rx_data_b_s) == wr4_b_s[1]) rx_parity_err_b <= 1'b1;
                         rx_sample_cnt_b <= 6'd0;
                         rx_state_b      <= RX_STOP;
                     end
@@ -1262,7 +1271,7 @@ always @(posedge clk or negedge sreset_n_b) begin
                 RX_STOP: begin
                     rx_sample_cnt_b <= rx_sample_cnt_b + 1'b1;
                     if (rx_sample_cnt_b == rx_bit_sample_b_s) begin
-                        rx_framing_err_b <= (rx_data_b_s != 1'b1);
+                        if (rx_data_b_s != 1'b1) rx_framing_err_b <= 1'b1;
                         if (!rx_fifo_wfull_b) begin
                             rx_fifo_wdata_b_s <= rx_shift_b >> (8 - rx_char_bits_b_s);
                             rx_fifo_wen_b_s   <= 1'b1;
@@ -1459,75 +1468,68 @@ end
 // Read Registers (RR0/RR1/RR2/RR3/RR8/RR10/RR12/RR13/RR15)
 //============================================================================
 
-// RR0 - Transmit/Receive Buffer Status
+reg zc_latch_a, zc_latch_b;
+
 assign rr0_a = {
-    break_a_c,             // Break/Abort
-    tx_underrun_a_c,       // TX Underrun/EOM
-    ~ctsa_sync[2],         // CTS
-    ~synca_sync[2],        // Sync/Hunt (async: follows /SYNCA pin)
-    ~dcda_sync[2],         // DCD
-    tx_room_clk_a,         // TX Buffer Empty (= room available)
-    1'b0,                  // Zero Count
-    rx_avail_clk_a         // RX Character Available
+    break_a_c,
+    tx_underrun_a_c,
+    ~ctsa_sync[2],
+    ~synca_sync[2],
+    ~dcda_sync[2],
+    tx_room_clk_a,
+    wr15_a[1] ? zc_latch_a : (brg_enabled_a_s && brg_counter_a == 17'd0),
+    rx_avail_clk_a
 };
 
 assign rr0_b = {
     break_b_c,
     tx_underrun_b_c,
     ~ctsb_sync[2],
-    ~syncb_sync[2],        // Sync/Hunt (async: follows /SYNCB pin)
+    ~syncb_sync[2],
     ~dcdb_sync[2],
     tx_room_clk_b,
-    1'b0,
+    wr15_b[1] ? zc_latch_b : (brg_enabled_b_s && brg_counter_b == 17'd0),
     rx_avail_clk_b
 };
 
-// RR1 - Special Receive Condition Status
 assign rr1_a = {
-    1'b0,                  // End of Frame (SDLC)
-    1'b0,                  // CRC/Framing Error
+    1'b0,
+    rx_framing_err_a_c,
     rx_overrun_a_c,
     rx_parity_err_a_c,
-    3'b000,                // Residue Code
-    tx_all_sent_a          // All Sent
+    3'b011,
+    tx_all_sent_a
 };
 
 assign rr1_b = {
     1'b0,
-    1'b0,
+    rx_framing_err_b_c,
     rx_overrun_b_c,
     rx_parity_err_b_c,
-    3'b000,
+    3'b011,
     tx_all_sent_b
 };
 
-// RR2 - Interrupt Vector
-// Per Z8530 datasheet: "If the vector is read in Channel A, status is never
-// included. If the vector is read in Channel B, status is always included."
-// So RR2_b is ALWAYS status-modified; VIS (WR9[0]) gates only the INTACK-
-// cycle vector, which this model doesn't implement.
 wire status_high = wr9_a[4];
 
-// IE wires (declared here so the vector arbitration below can use the
-// gated *_int_active_* views; the full interrupt logic block follows).
-wire rx_int_enable_a = (wr1_a[4:3] == 2'b01) || (wr1_a[4:3] == 2'b10);
-wire rx_int_enable_b = (wr1_b[4:3] == 2'b01) || (wr1_b[4:3] == 2'b10);
+wire spec_rx_a        = rx_overrun_a_c | rx_framing_err_a_c | (wr1_a[2] & rx_parity_err_a_c);
+wire spec_rx_b        = rx_overrun_b_c | rx_framing_err_b_c | (wr1_b[2] & rx_parity_err_b_c);
+wire rx_int_enable_a  = (wr1_a[4:3] == 2'b01) || (wr1_a[4:3] == 2'b10);
+wire rx_int_enable_b  = (wr1_b[4:3] == 2'b01) || (wr1_b[4:3] == 2'b10);
+wire rx_spec_active_a = spec_rx_a && (wr1_a[4:3] != 2'b00);
+wire rx_spec_active_b = spec_rx_b && (wr1_b[4:3] != 2'b00);
 
-// Gated IP -> IE views. RR3 still shows raw IPs per datasheet; only the
-// /INT output and the vector arbiter are masked by WR1[4:3]/WR1[1]/WR1[0].
-wire rx_int_active_a  = rx_int_pend_a  & rx_int_enable_a;
+wire rx_int_active_a  = (rx_int_pend_a & rx_int_enable_a) | rx_spec_active_a;
 wire tx_int_active_a  = tx_int_pend_a  & wr1_a[1];
 wire ext_int_active_a = ext_int_pend_a & wr1_a[0];
-wire rx_int_active_b  = rx_int_pend_b  & rx_int_enable_b;
+wire rx_int_active_b  = (rx_int_pend_b & rx_int_enable_b) | rx_spec_active_b;
 wire tx_int_active_b  = tx_int_pend_b  & wr1_b[1];
 wire ext_int_active_b = ext_int_pend_b & wr1_b[0];
 
-// Vector arbitration uses the gated (active) interrupt views so a disabled
-// source never appears as the highest-priority pending interrupt.
-wire [2:0] int_status = rx_int_active_a  ? 3'b110 :
+wire [2:0] int_status = rx_int_active_a  ? (rx_spec_active_a ? 3'b111 : 3'b110) :
                         tx_int_active_a  ? 3'b100 :
                         ext_int_active_a ? 3'b101 :
-                        rx_int_active_b  ? 3'b010 :
+                        rx_int_active_b  ? (rx_spec_active_b ? 3'b011 : 3'b010) :
                         tx_int_active_b  ? 3'b000 :
                         ext_int_active_b ? 3'b001 : 3'b011;
 
@@ -1623,9 +1625,22 @@ wire break_change_a = (break_a_c != break_a_d);
 wire break_change_b = (break_b_c != break_b_d);
 
 wire ext_int_set_a = (wr15_a[5] & cts_change_a) | (wr15_a[3] & dcd_change_a)
-                   | (wr15_a[7] & break_change_a);
+                   | (wr15_a[7] & break_change_a) | (wr15_a[1] & brg_zc_a_pulse);
 wire ext_int_set_b = (wr15_b[5] & cts_change_b) | (wr15_b[3] & dcd_change_b)
-                   | (wr15_b[7] & break_change_b);
+                   | (wr15_b[7] & break_change_b) | (wr15_b[1] & brg_zc_b_pulse);
+
+always @(posedge clk or negedge reset_n) begin
+    if (!reset_n) begin
+        zc_latch_a <= 1'b0;
+        zc_latch_b <= 1'b0;
+    end else begin
+        if (rst_a_clk || reset_ext_int_cmd_a || !wr15_a[1]) zc_latch_a <= 1'b0;
+        else if (brg_zc_a_pulse)                            zc_latch_a <= 1'b1;
+
+        if (rst_b_clk || reset_ext_int_cmd_b || !wr15_b[1]) zc_latch_b <= 1'b0;
+        else if (brg_zc_b_pulse)                            zc_latch_b <= 1'b1;
+    end
+end
 
 // rx_fifo_rempty falling-edge detect = "a new byte just became visible"
 reg rx_fifo_rempty_a_d, rx_fifo_rempty_b_d;
