@@ -81,9 +81,8 @@ module next_floppy #(parameter CLK_HZ = 50000000,
 
 localparam SRA_INT     = 8'h80, SRA_DRV1_N = 8'h40, SRA_TRK0_N = 8'h10,
            SRA_WP_N    = 8'h02;
-localparam STAT_RQM    = 8'h80, STAT_DIO   = 8'h40, STAT_NONDMA = 8'h20,
+localparam STAT_RQM    = 8'h80, STAT_DIO   = 8'h40,
            STAT_CMDBSY = 8'h10;
-localparam CTRL_EJECT  = 8'h80, CTRL_82077 = 8'h40, CTRL_DRV_ID = 8'h04;
 
 localparam IC_NORMAL   = 8'h00, IC_ABNORMAL = 8'h40, IC_INV_CMD = 8'h80;
 localparam ST0_SE      = 8'h20;
@@ -95,8 +94,7 @@ localparam ST3_WP      = 8'h40, ST3_T0      = 8'h10,
 
 reg  [7:0] dor;              // digital output
 reg  [7:0] msr;              // main status
-reg  [7:0] dsr;              // data rate select (write-only)
-reg  [7:0] ccr;              // configuration control (data rate)
+reg  [1:0] ccr;              // configuration control (data rate)
 // The external control register is not one register.  Writing it is a
 // command - select the DMA channel, eject - and FLP_Select_Write never
 // stores the value.  Reading it returns status that floppy_dor_write
@@ -104,7 +102,6 @@ reg  [7:0] ccr;              // configuration control (data rate)
 // Keeping one register for both let a channel-select write erase the
 // media ID and leave the ROM seeing an empty drive.
 reg        sel_82077;        // written at +8, selects the DMA channel
-reg  [7:0] ctrl_st = 8'h00;  // read at +8: drive and media status
 reg  [7:0] st0, st1, st2;
 reg  [7:0] pcn_v [0:1];      // present cylinder, per drive
 reg        eis;              // implied seek enabled
@@ -120,15 +117,27 @@ reg        io_ds;             // command-selected drive during a transfer
 // (FLP_MAX_DRIVES 2).  The DOR's drive select says which one the
 // registers, the medium and the sector addressing refer to, so
 // per-drive state behind a selected view leaves their users unchanged.
-reg  [1:0] present_v = 2'b00; // an image is mounted
+reg  [1:0] present_v;         // an image is mounted
 // There is no separate drive-present input on this interface.  Drive 0 is
 // fitted by default; a valid mount proves that the corresponding optional
 // drive is fitted, and ejecting its removable medium does not undo that.
-reg  [1:0] connected_v = 2'b01;
-reg  [1:0] readonly_v = 2'b00;
-reg  [1:0] spinning_v = 2'b00;
+reg  [1:0] connected_v;
+reg  [1:0] readonly_v;
+reg  [1:0] spinning_v;
+reg  [1:0] dskchg_v;
 reg  [7:0] spt_v [0:1];
 reg  [7:0] max_spt_v [0:1];
+
+initial begin
+	present_v   = 2'b00;
+	connected_v = 2'b01;
+	readonly_v  = 2'b00;
+	spinning_v  = 2'b00;
+	dskchg_v    = 2'b11;
+	spt_v[0]    = 8'd0; spt_v[1]    = 8'd0;
+	max_spt_v[0]= 8'd0; max_spt_v[1]= 8'd0;
+	blocksize_v[0] = 3'd0; blocksize_v[1] = 3'd0;
+end
 
 wire        ds        = dor[0];          // DOR drive select
 wire  [7:0] cyl       = cyl_v[ds];
@@ -166,7 +175,7 @@ wire [1:0] drv_connected = connected_v;
 // flags its own doubt about clearing the ID when the motor stops.
 // Reporting the drive as it is removes the ordering entirely: a disk
 // put in is seen by the next read, whenever that comes.
-wire [7:0] ctrl_rd = {ctrl_st[7:3], ~drv_connected[ds], media_of(ds)};
+wire [7:0] ctrl_rd = {5'd0, ~drv_connected[ds], media_of(ds)};
 
 function [1:0] media_of;
 	input d;
@@ -183,7 +192,7 @@ function rate_ok;
 		          ((spt_v[d] == 8'd36) && (ccr[1:0] == 2'b11));
 	end
 endfunction
-wire [7:0] dir = present ? 8'h00 : 8'h80;  // disk change when empty
+wire [7:0] dir = (!present || dskchg_v[ds]) ? 8'h80 : 8'h00;  // sticky 82077 DSKCHG
 
 //----------------------------------------------------------------------------
 // command and result FIFO
@@ -261,9 +270,10 @@ assign rdata = {`FLP_READ(a_even), `FLP_READ(a_odd)};
 reg  [7:0] sbuf [0:1023];
 reg  [7:0] sbuf_q;
 reg        sd_rd_act;
+reg        sd_abort_wait;
 
 localparam E_SEEKINT = 4'd11;   // a seek in progress, drive busy
-localparam E_IDLE  = 4'd0,  E_EXEC   = 4'd1,  E_RESULT = 4'd2,
+localparam E_IDLE  = 4'd0,  E_EXEC   = 4'd1,
            E_RD_GO = 4'd3,  E_RD_ACK = 4'd4,  E_XFER   = 4'd5,
            E_WR_GO = 4'd6,  E_WR_ACK = 4'd7,  E_NEXT   = 4'd8,
            E_INT   = 4'd9,  E_SEEKDLY= 4'd10,
@@ -274,8 +284,8 @@ localparam E_IDLE  = 4'd0,  E_EXEC   = 4'd1,  E_RESULT = 4'd2,
 // final byte after sd_ack falls.  sd_rd_act is ownership latched from this
 // drive's ack, so it admits that tail without accepting another slot's data.
 wire        in_sd_read = ((est == E_RD_GO) || (est == E_RD_ACK)) &&
-                         (sd_rd_act || sd_ack);
-wire        in_sd  = (sd_rd_act | sd_rd | sd_wr | sd_ack);
+                         (sd_rd_act || (sd_ack && sd_rd));
+wire        in_sd  = (sd_rd_act | sd_rd | sd_wr | sd_ack | sd_abort_wait);
 wire  [9:0] s_addr = in_sd ? {1'b0, sd_buff_addr} : buf_addr;
 wire        s_we   = in_sd ? (sd_buff_wr & in_sd_read) : buf_we;
 wire  [7:0] s_wd   = in_sd ? sd_buff_dout : buf_wdata;
@@ -287,12 +297,15 @@ assign sd_buff_din = sbuf_q;
 // geometry: 80 cylinders, 2 heads, sectors per track from the size
 //----------------------------------------------------------------------------
 
-localparam CYLS = 8'd80, HEADS = 8'd2;
+localparam CYLS = 8'd80;
 
 wire [10:0] sec_size = 11'd128 << blocksize_v[io_ds];
-wire [31:0] lba = (({24'd0, cyl_v[io_ds]} * HEADS) +
-                   {31'd0, head_v[io_ds]}) * {24'd0, spt_v[io_ds]}
-                  + {24'd0, sector_v[io_ds]} - 32'd1;
+wire  [8:0] tr9      = {cyl_v[io_ds], head_v[io_ds]};
+wire [11:0] tr_x9    = {tr9, 3'b000} + {3'b000, tr9};
+wire [13:0] tr_base  = (spt_v[io_ds] == 8'd9)  ? {2'b00, tr_x9} :
+                       (spt_v[io_ds] == 8'd18) ? {1'b0, tr_x9, 1'b0} :
+                       (spt_v[io_ds] == 8'd36) ? {tr_x9, 2'b00} : 14'd0;
+wire [31:0] lba      = {18'd0, tr_base} + {24'd0, sector_v[io_ds]} - 32'd1;
 
 assign sd_lba  = lba;
 
@@ -303,14 +316,15 @@ assign sd_lba  = lba;
 reg  [7:0] sec_left;         // sectors still to transfer
 reg        is_write;
 reg        format_mode;
+reg  [7:0] fmt_fill;
 reg  [9:0] zero_pos;
 reg [19:0] dly;
 
-// sbuf has one procedural writer.  FORMAT's zero fill is selected ahead of
+// sbuf has one procedural writer.  FORMAT's fill byte is selected ahead of
 // the otherwise shared SD/DMA write port while the engine owns the buffer.
 wire fmt_zero_we = (est == E_FMT_ZERO);
 always @(posedge clk) begin
-	if (fmt_zero_we) sbuf[zero_pos] <= 8'h00;
+	if (fmt_zero_we) sbuf[zero_pos] <= fmt_fill;
 	else if (s_we) sbuf[s_addr] <= s_wd;
 	sbuf_q <= sbuf[s_addr];
 end
@@ -338,12 +352,15 @@ assign dma_req = dma_req_r;
 assign dma_wr  = dma_wr_r;
 assign buf_len = (format_mode && (est == E_XFER)) ? 11'd4 : sec_size;
 
-localparam TICK = CLK_HZ / 1000000;
+localparam integer TICK = CLK_HZ / 1000000;
+localparam integer TICK_M1 = (TICK <= 1) ? 0 : (TICK - 1);
 localparam [19:0] DMA_TIMEOUT_US = 20'd100000;
 localparam [19:0] RESET_POLL_US  = 20'd1000000;
 localparam TICK_W = (TICK <= 1) ? 1 : $clog2(TICK);
+localparam [TICK_W-1:0] TICK_LAST = TICK_M1[TICK_W-1:0];
 reg [TICK_W-1:0] tickcnt;
-wire tick = (tickcnt == TICK-1);
+wire tick = (tickcnt == TICK_LAST);
+wire unused_flp_bits = &{1'b0, addr[0], cmd[6:5]};
 
 integer i;
 
@@ -367,6 +384,7 @@ task automatic controller_reset;
 		cmd_want <= 0; cmd_got <= 0; cmd_phase <= 0;
 		res_size <= 0;
 		est <= E_IDLE;
+		if (sd_ack) sd_abort_wait <= 1'b1;
 		sd_rd <= 0; sd_wr <= 0; sd_rd_act <= 0;
 		dma_req_r <= 0; dma_wr_r <= 0;
 		sec_left <= 0;
@@ -378,8 +396,6 @@ wire       img_is_720  = (img_size == 64'd737280);
 wire       img_is_1440 = (img_size == 64'd1474560);
 wire       img_is_2880 = (img_size == 64'd2949120);
 wire       img_valid   = img_is_720 || img_is_1440 || img_is_2880;
-wire [1:0] img_media   = img_is_720 ? MEDIA_720 : img_is_2880 ? MEDIA_2880 :
-                         img_is_1440 ? MEDIA_1440 : MEDIA_NONE;
 wire [7:0] img_spt     = img_is_720 ? 8'd9 : img_is_1440 ? 8'd18 :
                          img_is_2880 ? 8'd36 : 8'd0;
 wire [7:0] ccr_spt_w   = (ccr[1:0] == 2'b10) ? 8'd9  :
@@ -408,8 +424,7 @@ always @(posedge clk) begin : main_seq
 		dor <= 8'h00;
 		spinning_v <= 2'b00;
 		msr <= STAT_RQM;
-		dsr <= 8'h00;
-		ccr <= 8'h00;
+		ccr <= 2'b00;
 		sel_82077 <= 1'b0;
 		st0 <= 0; st1 <= 0; st2 <= 0;
 		pcn_v[0] <= 0;
@@ -419,45 +434,23 @@ always @(posedge clk) begin : main_seq
 		cyl_v[0] <= 0; cyl_v[1] <= 0;
 		head_v <= 2'b00;
 		sector_v[0] <= 1; sector_v[1] <= 1;
-		blocksize_v[0] <= present_v[0] ? blocksize_v[0] : 3'd0;
-		blocksize_v[1] <= present_v[1] ? blocksize_v[1] : 3'd0;
+		blocksize_v[0] <= present_v[0] ? 3'd2 : 3'd0;
+		blocksize_v[1] <= present_v[1] ? 3'd2 : 3'd0;
 		io_ds <= 0;
 		cmd <= 0; cmd_want <= 0; cmd_got <= 0; cmd_phase <= 0;
 		res_size <= 0;
 		est <= E_IDLE;
+		sd_abort_wait <= sd_ack;
 		sd_rd <= 0; sd_wr <= 0; sd_rd_act <= 0;
 		sec_left <= 0; is_write <= 0;
-		format_mode <= 0; zero_pos <= 0;
+		format_mode <= 0; fmt_fill <= 8'h00; zero_pos <= 0;
 		dma_req_r <= 0; dma_wr_r <= 0;
 		dly <= 0;
 		tickcnt <= 0;
 	end
 	else begin
-		tickcnt <= tick ? 1'd0 : tickcnt + 1'd1;
-
-		//------------------------------------------------------------
-		// medium
-		//------------------------------------------------------------
-		for (i = 0; i < 2; i = i + 1) begin
-			if (img_mounted[i]) begin
-				if (ds == i[0]) begin
-					ctrl_st[2]   <= 1'b0;
-					ctrl_st[1:0] <= img_media;
-				end
-				present_v[i]   <= img_valid;
-				readonly_v[i]  <= img_valid && img_readonly;
-				spt_v[i]       <= img_spt;
-				max_spt_v[i]   <= img_spt;
-				blocksize_v[i] <= img_valid ? 3'd2 : 3'd0;
-				if (img_valid) begin
-					connected_v[i] <= 1'b1;
-					spinning_v[i]  <= 1'b0;
-					cyl_v[i]       <= 0;
-					head_v[i]      <= 1'b0;
-					sector_v[i]    <= 0;
-				end
-			end
-		end
+		tickcnt <= tick ? {TICK_W{1'b0}} : (tickcnt + {{(TICK_W-1){1'b0}}, 1'b1});
+		if (sd_abort_wait && !sd_ack) sd_abort_wait <= 1'b0;
 
 		//------------------------------------------------------------
 		// execution
@@ -496,15 +489,17 @@ always @(posedge clk) begin : main_seq
 				est <= E_XFER;
 			end
 			else begin
-				sd_rd <= 1;
 				est <= E_RD_GO;
 			end
 		end
 
-		E_RD_GO: if (sd_ack) begin
-			sd_rd <= 0;
-			sd_rd_act <= 1;
-			est <= E_RD_ACK;
+		E_RD_GO: begin
+			if (sd_ack && sd_rd) begin
+				sd_rd <= 0;
+				sd_rd_act <= 1;
+				est <= E_RD_ACK;
+			end
+			else if (!sd_abort_wait) sd_rd <= 1;
 		end
 
 		E_RD_ACK: if (!sd_ack) begin
@@ -549,8 +544,8 @@ always @(posedge clk) begin : main_seq
 		end
 
 		E_FMT_ZERO: begin
-			if (zero_pos == sec_size-1) est <= E_WR_GO;
-			else zero_pos <= zero_pos + 1'd1;
+			if ({1'b0, zero_pos} == (sec_size - 11'd1)) est <= E_WR_GO;
+			else zero_pos <= zero_pos + 10'd1;
 		end
 
 		E_WR_GO: begin
@@ -558,13 +553,11 @@ always @(posedge clk) begin : main_seq
 				sd_wr <= 0;
 				est <= E_NEXT;
 			end
-			else begin
-				sd_wr <= 1;
-				if (sd_ack) begin
-					sd_wr <= 0;
-					est <= E_WR_ACK;
-				end
+			else if (sd_ack && sd_wr) begin
+				sd_wr <= 0;
+				est <= E_WR_ACK;
 			end
+			else if (!sd_abort_wait) sd_wr <= 1;
 		end
 
 		E_WR_ACK: if (!sd_ack) est <= E_NEXT;
@@ -639,24 +632,14 @@ always @(posedge clk) begin : main_seq
 							do_ctrl_rst = 1'b1;
 							do_poll_arm = v[2];
 						end
-						if (!v[1] && drv_connected[v[0]]) begin
-							ctrl_st[2]   <= 1'b0;
-							ctrl_st[1:0] <= (v[0] ? v[5] : v[4])
-							                ? media_of(v[0]) : MEDIA_NONE;
-						end
-						else begin
-							ctrl_st[2]   <= 1'b1;   // no such drive
-							ctrl_st[1:0] <= MEDIA_NONE;
-						end
 					end
 					4'h4: begin               // data rate select
-						dsr <= v & 8'h7F;
 						if (v[7]) begin
 							do_ctrl_rst = 1'b1;
 							do_poll_arm = 1'b1;
 						end
 					end
-					4'h7: ccr <= v;          // configuration control
+					4'h7: ccr <= v[1:0];      // configuration control
 					4'h8: begin : ctrl_wr
 						reg eject_d;
 						eject_d = v[5] ? 1'b0 : ds;
@@ -669,6 +652,7 @@ always @(posedge clk) begin : main_seq
 						end
 						if (v[7]) begin
 							present_v[eject_d] <= 0;
+							dskchg_v[eject_d] <= 1'b1;
 							readonly_v[eject_d] <= 0;
 							spt_v[eject_d] <= 0;
 							max_spt_v[eject_d] <= 0;
@@ -687,10 +671,16 @@ always @(posedge clk) begin : main_seq
 							if (cmd_bytes(v[4:0]) == 0) begin
 								case (v[4:0])
 								5'h08: begin      // sense interrupt status
-									int_pend <= 0;
-									res[0] <= st0;
-									res[1] <= pcn_v[io_ds];
-									res_size <= 4'd2;
+									if (int_pend) begin
+										int_pend <= 0;
+										res[0] <= st0;
+										res[1] <= pcn_v[io_ds];
+										res_size <= 4'd2;
+									end else begin
+										st0 <= IC_INV_CMD;
+										res[0] <= IC_INV_CMD;
+										res_size <= 4'd1;
+									end
 									msr <= STAT_RQM | STAT_DIO;
 								end
 								5'h10: begin      // version
@@ -725,6 +715,7 @@ always @(posedge clk) begin : main_seq
 								5'h07: begin      // recalibrate
 									if (drv_connected[v[0]]) begin
 										io_ds <= v[0];
+										if (present_v[v[0]]) dskchg_v[v[0]] <= 1'b0;
 										cyl_v[v[0]] <= 0;
 										pcn_v[v[0]] <= 0;
 										st0 <= IC_NORMAL | ST0_SE;
@@ -738,6 +729,7 @@ always @(posedge clk) begin : main_seq
 								end
 								5'h0F: begin      // seek
 									io_ds <= cmd_data[0][0];
+									if (present_v[cmd_data[0][0]]) dskchg_v[cmd_data[0][0]] <= 1'b0;
 									cyl_v[cmd_data[0][0]] <= v;
 									pcn_v[cmd_data[0][0]] <= v;
 									head_v[cmd_data[0][0]] <= cmd_data[0][2];
@@ -789,6 +781,7 @@ always @(posedge clk) begin : main_seq
 									head_v[d] <= cmd_data[0][2];
 									sector_v[d] <= cmd_data[3];
 									if (eis) begin
+										if (present_v[d] && cyl_v[d] != cmd_data[1]) dskchg_v[d] <= 1'b0;
 										cyl_v[d] <= cmd_data[1];
 										pcn_v[d] <= cmd_data[1];
 									end
@@ -799,10 +792,10 @@ always @(posedge clk) begin : main_seq
 									if (cmd_data[1] >= CYLS) e1 = e1 | ST1_ND;
 									if ((cmd_data[3] == 0) || (cmd_data[3] > spt_v[d])) e1 = e1 | ST1_EN;
 									if ((cmd[4:0] == 5'h05) && readonly_v[d]) e1 = e1 | ST1_NW;
-									sec_left  <= ((cmd_data[5] >= cmd_data[3])
-									              ? (cmd_data[5] - cmd_data[3] + 8'd1)
-									              : 8'd1) +
-									             ((cmd[7] && !cmd_data[0][2]) ? cmd_data[5] : 8'd0);
+									sec_left  <= (cmd_data[5] >= cmd_data[3])
+									             ? ((cmd_data[5] - cmd_data[3] + 8'd1) +
+									                ((cmd[7] && !cmd_data[0][2]) ? cmd_data[5] : 8'd0))
+									             : 8'd1;
 									is_write  <= (cmd[4:0] == 5'h05);
 									format_mode <= 0;
 									st0 <= ((e1 != 0) || (e2 != 0)) ? IC_ABNORMAL : 0;
@@ -856,6 +849,7 @@ always @(posedge clk) begin : main_seq
 										spt_v[d] <= ccr_spt_w;
 										blocksize_v[d] <= 3'd2;
 										sec_left <= cmd_data[2];
+										fmt_fill <= v;
 										is_write <= 1;
 										format_mode <= 1;
 										msr <= STAT_CMDBSY;
@@ -866,7 +860,9 @@ always @(posedge clk) begin : main_seq
 									st0 <= IC_INV_CMD;
 									res[0] <= IC_INV_CMD;
 									res_size <= 4'd1;
+									int_pend <= 1;
 									msr <= STAT_RQM | STAT_DIO;
+									do_cancel_poll = 1'b1;
 								end
 								endcase
 							end
@@ -914,6 +910,27 @@ always @(posedge clk) begin : main_seq
 			else begin
 				msr <= (msr | STAT_RQM) & ~STAT_DIO;
 				int_pend <= 0;
+			end
+		end
+	end
+
+	//------------------------------------------------------------
+	// medium (accepted both inside and outside reset, as tc_scsi)
+	//------------------------------------------------------------
+	for (i = 0; i < 2; i = i + 1) begin
+		if (img_mounted[i]) begin
+			present_v[i]   <= img_valid;
+			dskchg_v[i]    <= 1'b1;
+			readonly_v[i]  <= img_valid && img_readonly;
+			spt_v[i]       <= img_spt;
+			max_spt_v[i]   <= img_spt;
+			blocksize_v[i] <= img_valid ? 3'd2 : 3'd0;
+			if (img_valid) begin
+				connected_v[i] <= 1'b1;
+				spinning_v[i]  <= 1'b0;
+				cyl_v[i]       <= 0;
+				head_v[i]      <= 1'b0;
+				sector_v[i]    <= 1;
 			end
 		end
 	end

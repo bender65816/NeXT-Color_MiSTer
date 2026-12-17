@@ -8,7 +8,10 @@
 
 struct fileTYPE
 {
-	FILE   *fp;
+	union {
+		FILE *fp;
+		FILE *filp;
+	};
 	int64_t size;
 	char    name[1024];
 	bool opened() const { return fp != nullptr; }

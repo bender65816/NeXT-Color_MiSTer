@@ -273,6 +273,7 @@ function automatic [6:0] next_key;
 			8'h70: next_key = 7'h0b;   // kp 0
 			8'h71: next_key = 7'h0c;   // kp period
 			8'h7C: next_key = 7'h25;   // kp asterisk
+			8'h84: next_key = 7'h25;   // Alt+SysRq -> kp asterisk (TKL warm-reset chord)
 			8'h05: next_key = 7'h01;   // F1 -> brightness down
 			8'h06: next_key = 7'h19;   // F2 -> brightness up
 			8'h03: next_key = 7'h02;   // F5 -> sound down
@@ -291,6 +292,7 @@ function automatic [6:0] next_key;
 			8'h6C: next_key = 7'h1a;   // home -> sound up
 			8'h7A: next_key = 7'h01;   // page down -> brightness down
 			8'h7D: next_key = 7'h19;   // page up -> brightness up
+			8'h7C: next_key = 7'h25;   // print screen -> kp asterisk (TKL warm-reset chord)
 			default: ;
 		endcase
 	end
@@ -432,15 +434,18 @@ wire       ps2_ext  = key_lat[8];
 wire [7:0] ps2_code = key_lat[7:0];
 
 // mouse: dx/dy are 9-bit two's complement (byte plus its sign bit from the
-// status byte).  PS/2 dy is up-positive; the NeXT wants down-positive.
+// status byte), clamped to ±63 when PS/2 overflow bits [7:6] assert.
+// PS/2 dy is up-positive; the NeXT wants down-positive.
 wire        mouse_ev = ps2_mouse[24] != mouse_tgl;
-wire signed [9:0] mouse_dx =  $signed({ps2_mouse[4], ps2_mouse[4], ps2_mouse[15:8]});
-wire signed [9:0] mouse_dy = -$signed({ps2_mouse[5], ps2_mouse[5], ps2_mouse[23:16]});
+wire signed [9:0] mouse_dx = ps2_mouse[6] ? (ps2_mouse[4] ? -10'sd63 : 10'sd63) :
+                                            $signed({ps2_mouse[4], ps2_mouse[4], ps2_mouse[15:8]});
+wire signed [9:0] mouse_dy = ps2_mouse[7] ? (ps2_mouse[5] ?  10'sd63 : -10'sd63) :
+                                           -$signed({ps2_mouse[5], ps2_mouse[5], ps2_mouse[23:16]});
 // NeXT mouse word: [15:9] y, [8] right up, [7:1] x, [0] left up
 wire [15:0] mouse16 = {mouse_field(mouse_dy), ~ps2_mouse[1],
                        mouse_field(mouse_dx), ~ps2_mouse[0]};
 /* verilator lint_off UNUSEDSIGNAL */
-wire unused_mouse = &{1'b0, ps2_mouse[7:6], ps2_mouse[3:2]};  // overflow, middle, bit 3
+wire unused_mouse = &{1'b0, ps2_mouse[3:2]};  // middle, bit 3
 /* verilator lint_on UNUSEDSIGNAL */
 
 // $0200E004 as it reads after this write (byte-lane merge)
@@ -794,13 +799,15 @@ always_ff @(posedge clk) begin
 	af_q <= afifo[af_rd];
 end
 
-// the frame of each tick, one clock later: 1 = queue, 2 = repeat, 0 = silence
-reg        tick_d;
+// the frame of each tick, one clock later: 1 = queue, 2 = repeat, 0 = silence.
+// tick_d2 spaces ASNDOUT ($C7) at least 2 clocks from any previous strobe so
+// next_sound_output's staggered Right-channel cycle (valid[0]) is never clobbered.
+reg        tick_d, tick_d2;
 reg  [1:0] src_d;
 reg        so_req_d;
 reg        asnd_pend;
 reg [31:0] asnd_frame;
-wire       asnd_fire = asnd_pend && !tick_d;
+wire       asnd_fire = asnd_pend && !sample_tick && !tick_d && !tick_d2;
 wire [31:0] out_frame = (src_d == 2'd1) ? af_q : (src_d == 2'd2) ? repeat_frame : 32'd0;
 
 next_sound_output output_processing (
@@ -833,7 +840,7 @@ always_ff @(posedge clk) begin
 		volume_bits <= 5'd0; volume_shift <= 11'd0; gpo <= 8'd0;
 		poll <= 16'd0; uspresc <= '0; sr_acc <= 32'd0;
 		af_wr <= 8'd0; af_rd <= 8'd0; af_cnt <= 9'd0;
-		tick_d <= 1'b0; src_d <= 2'd0;
+		tick_d <= 1'b0; tick_d2 <= 1'b0; src_d <= 2'd0;
 		so_req_d <= 1'b0;
 		asnd_pend <= 1'b0; asnd_frame <= 32'd0;
 		snd_post_cmd_we <= 1'b0; snd_post_cmd <= 8'd0;
@@ -842,6 +849,7 @@ always_ff @(posedge clk) begin
 		si_eval <= 1'b0;
 		snd_post_cmd_we <= 1'b0;
 		so_req_d <= so_req;
+		tick_d2  <= tick_d || asnd_fire;
 		if (asnd_fire) asnd_pend <= 1'b0;
 		uspresc <= us_tick ? '0 : uspresc + 1'd1;
 		sr_acc  <= sample_tick ? (sr_sum[31:0] - CLK_HZ) : sr_sum[31:0];
@@ -1003,8 +1011,10 @@ always_ff @(posedge clk) begin
 				end
 			end
 			else if (cmd == 8'hC7) begin
-				asnd_pend  <= 1'b1;
-				asnd_frame <= data_w;
+				if (!sndout_active) begin
+					asnd_pend  <= 1'b1;
+					asnd_frame <= data_w;
+				end
 			end
 		end
 

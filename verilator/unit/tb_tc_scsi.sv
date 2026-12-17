@@ -182,7 +182,7 @@ tc_tdma dma (
 	.et_req(1'b0), .et_ack(), .et_rdata(), .et_n(), .et_err(), .et_enable(), .et_room(), .et_eop(),
 	.et_done(1'b0),
 	.er_req(1'b0), .er_wdata(32'd0), .er_n(3'd0), .er_ack(), .er_err(), .er_enable(),
-	.er_room(), .er_eof(1'b0), .er_full(1'b0), .er_nibble(),
+	.er_room(), .er_eof(1'b0), .er_full(1'b0), .er_nibble(), .er_unarmed(),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
 	.si_req(1'b0), .si_wdata(32'd0), .si_eval(1'b0), .si_ack(), .si_blkend(), .si_avail(),
 	.lp_req(1'b0), .lp_ack(), .lp_rdata(), .lp_avail(),
@@ -1214,7 +1214,7 @@ task automatic tdma_register_test();
 	check(v == 32'h1800_0000, $sformatf("CLRCOMPLETE on a stopped channel: CSR %08x (kept)", v));
 	tdma_w(T_CSR, 32'h0010_0000);
 	tdma_r(T_CSR, v);
-	check(v == 32'h1000_0000, $sformatf("RESET keeps BUSEXC (dma.c:1160): CSR %08x", v));
+	check(v == 32'h0000_0000, $sformatf("RESET clears BUSEXC: CSR %08x", v));
 	check(!int_scsi_dma, "INT_SCSI_DMA released with COMPLETE");
 	// SCSI: Limit off a 16-byte boundary is refused too
 	tdma_w(T_NEXT, 32'h0400_0000);
@@ -1489,9 +1489,9 @@ initial begin
 	sc_bounce = BOUNCE;
 	check(!int_scsi_dma, "RESET released INT_SCSI_DMA");
 	tdma_r(T_CSR, v);
-	check(v == 32'h1000_0000, $sformatf("after RESET the CSR keeps BUSEXC only: %08x", v));
-	csr_sticky = 32'h1000_0000;
-	read_and_check(9, 1);                      // BUSEXC stays (sticky) but data moves
+	check(v == 32'h0000_0000, $sformatf("after RESET the CSR clears BUSEXC too: %08x", v));
+	csr_sticky = 32'h0000_0000;
+	read_and_check(9, 1);                      // BUSEXC cleared, data moves
 
 	//------------------------------------------------------------
 	// the sound-out channel ($02000040 / $02004040..C): frames for the

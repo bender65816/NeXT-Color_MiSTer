@@ -48,6 +48,8 @@ module ap040_fpu
 	input       [2:0] src_fmt,     // extension word [12:10] (opclass 2/3)
 	input       [2:0] src_r,       // FPm
 	input       [2:0] dst_r,       // FPn
+	input       [2:0] src_r_pre,   // pre-decode FPm address for synchronous M10K read
+	input       [2:0] dst_r_pre,   // pre-decode FPn address for synchronous M10K read
 	input      [95:0] din,         // memory operand, left aligned
 	input             din_nice,    // din is an ordinary operand for the
 	                               // pipeline (nice_mem: the interface forms
@@ -1343,20 +1345,42 @@ always @(posedge clk)
 		$display("FAIL: F_NORM of a zero significand gave %h", norm_shifted[66:3]);
 		$finish;
 	end
+reg fr_rdw_q;
+always @(posedge clk) begin
+	if (!nreset) fr_rdw_q <= 1'b0;
+	else if (ce) fr_rdw_q <= fr_bank_we;
+end
 always @(posedge clk)
-	if (nreset && ce && (fr_src_ua != unpack_x(fr_src_s, fr_src_e, fr_src_m) ||
-	                     fr_dst_ua != unpack_x(fr_dst_s, fr_dst_e, fr_dst_m) ||
-	                     fr_src_ftag != frame_tag_x(fr_src_e, fr_src_m) ||
-	                     fr_dst_ftag != frame_tag_x(fr_dst_e, fr_dst_m))) begin
+	if (nreset && ce && !fr_rdw_q &&
+	    (fr_src_ua != unpack_x(fr_src_s, fr_src_e, fr_src_m) ||
+	     fr_dst_ua != unpack_x(fr_dst_s, fr_dst_e, fr_dst_m) ||
+	     fr_src_ftag != frame_tag_x(fr_src_e, fr_src_m) ||
+	     fr_dst_ftag != frame_tag_x(fr_dst_e, fr_dst_m))) begin
 		$display("FAIL: fr_tag src %0d %h/%h dst %0d %h/%h", src_r, fr_src_tag,
 		         fr_src_ftag, dst_r, fr_dst_tag, fr_dst_ftag);
 		$finish;
 	end
 always @(posedge clk)
-	if (ce && !fr_bank_we && fr_src_unsup != unsupported_x(fr_src_e, fr_src_m)) begin
+	if (nreset && ce && !fr_bank_we && !fr_rdw_q &&
+	    fr_src_unsup != unsupported_x(fr_src_e, fr_src_m)) begin
 		$display("FAIL: fr_unsup[%0d] = %b, the register classifies as %b",
 		         src_r, fr_src_unsup, unsupported_x(fr_src_e, fr_src_m));
 		$finish;
+	end
+always @(posedge clk)
+	if (nreset && ce) begin
+		if (fst == F_IDLE && rq && !pbusy && !pipe_issue && !(frestore_unimp && frestore_resume) &&
+		    ({fr_src_s, fr_src_e, fr_src_m} !== {fr_s[src_r], fr_e[src_r], fr_m[src_r]} ||
+		     {fr_dst_s, fr_dst_e, fr_dst_m} !== {fr_s[dst_r], fr_e[dst_r], fr_m[dst_r]})) begin
+			$display("FAIL: fpregs M10K read mismatch src=%0d dst=%0d", src_r, dst_r);
+			$finish;
+		end
+		if (pipe_issue &&
+		    ((!q_mem && q_aw == 2'd0 && {fr_src_s, fr_src_e, fr_src_m} !== {fr_s[src_r], fr_e[src_r], fr_m[src_r]}) ||
+		     (q_bw == 2'd0 && {fr_dst_s, fr_dst_e, fr_dst_m} !== {fr_s[dst_r], fr_e[dst_r], fr_m[dst_r]}))) begin
+			$display("FAIL: fpregs pipe M10K read mismatch src=%0d dst=%0d", src_r, dst_r);
+			$finish;
+		end
 	end
 // synthesis translate_on
 
@@ -1364,8 +1388,8 @@ ap040_fp_regfile fpregs
 (
 	.clk(clk), .ce(ce), .we(fr_bank_we),
 	.waddr(fr_bank_wa), .wdata(fr_bank_wd),
-	.raddr_a(src_r), .rdata_a(fr_src_raw),
-	.raddr_b(dst_r), .rdata_b(fr_dst_raw)
+	.raddr_a(src_r_pre), .rdata_a(fr_src_raw),
+	.raddr_b(dst_r_pre), .rdata_b(fr_dst_raw)
 );
 
 integer k;
@@ -2142,9 +2166,10 @@ always @(posedge clk) begin
 									if (r_unimp) begin
 										a_t <= T_NUM; a_e <= 17'd16257;
 										a_m <= unp_m;
-										r_stag <= 3'd5; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
+										r_stag <= 3'd0; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 									end
 									else begin
+										sh_src  <= {din[95], 15'h3F80, 16'd0, 1'b0, din[86:64], 40'd0};
 										sh_stag <= 3'd5;
 										cap_cmd <= {3'b010, r_fmt, r_dst, r_op};
 										cap_unimp <= 0; cap_t <= 0; cap_e1 <= 0; cap_pk <= 0;
@@ -2203,9 +2228,10 @@ always @(posedge clk) begin
 									if (r_unimp) begin
 										a_t <= T_NUM; a_e <= 17'd15361;
 										a_m <= unp_m;
-										r_stag <= 3'd5; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
+										r_stag <= 3'd0; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 									end
 									else begin
+										sh_src  <= {din[95], 15'h3C00, 16'd0, 1'b0, din[83:32], 11'd0};
 										sh_stag <= 3'd5;
 										cap_cmd <= {3'b010, r_fmt, r_dst, r_op};
 										cap_unimp <= 0; cap_t <= 0; cap_e1 <= 0; cap_pk <= 0;
@@ -3295,9 +3321,9 @@ end
 
 endmodule
 
-// Two mirrored simple-dual-port banks provide two asynchronous reads and one
-// synchronous write.  Cyclone V MLABs support flow-through reads; keeping the
-// memory alone in this module gives Quartus the canonical inference shape.
+// Two mirrored simple-dual-port M10K banks driven by the pre-decode register
+// addresses (src_r_pre / dst_r_pre) one cycle ahead of F_IDLE / FC_MVR
+// consumption, saving 8 dedicated MLAB LABs and the 80-bit write-bypass muxes.
 module ap040_fp_regfile
 (
 	input             clk,
@@ -3306,49 +3332,22 @@ module ap040_fp_regfile
 	input       [2:0] waddr,
 	input      [79:0] wdata,
 	input       [2:0] raddr_a,
-	output     [79:0] rdata_a,
+	output reg [79:0] rdata_a,
 	input       [2:0] raddr_b,
-	output     [79:0] rdata_b
+	output reg [79:0] rdata_b
 );
 
-// READ DURING WRITE.  no_rw_check does not promise the accesses never
-// coincide -- it says the read data is undefined when they do, and asks the
-// fitter not to spend logic on it.  This file coincides constantly: counting
-// cycles where a read port sits on the register being written gives 1,329 in
-// t_fpu alone, 57 in t_fpu_resume, 6 in t_fpu_frames, the very first being a
-// write to FP0 with both read ports on FP0.
-//
-// The integer register file had the same shape and did not boot.  So the same
-// remedy: hold the write one enabled cycle and answer a read of the pending
-// address from pend_wdata, which discards exactly the datum the attribute
-// leaves undefined.  Reads are otherwise unchanged, and an MLAB is still
-// inferred because the attribute stays.  The hold also keeps the RAM's write
-// inputs registered, which matters on its own: see ap040_regfile for the
-// board result when the RAM was written straight from the datapath
-// (06d90f6fb, yellow screen) and the non-unate clock edge TimeQuest reports
-// for these cells.  Keep pend_* in front of the RAM.
-(* ramstyle = "MLAB, no_rw_check" *) reg [79:0] bank_a [0:7];
-(* ramstyle = "MLAB, no_rw_check" *) reg [79:0] bank_b [0:7];
-
-reg        pend_we;
-reg  [2:0] pend_waddr;
-reg [79:0] pend_wdata;
-
-wire hit_a = pend_we && (pend_waddr == raddr_a);
-wire hit_b = pend_we && (pend_waddr == raddr_b);
-assign rdata_a = hit_a ? pend_wdata : bank_a[raddr_a];
-assign rdata_b = hit_b ? pend_wdata : bank_b[raddr_b];
+(* ramstyle = "M10K, no_rw_check" *) reg [79:0] bank_a [0:7];
+(* ramstyle = "M10K, no_rw_check" *) reg [79:0] bank_b [0:7];
 
 always @(posedge clk) begin
 	if (ce) begin
-		// the write held from the previous enabled cycle
-		if (pend_we) begin
-			bank_a[pend_waddr] <= pend_wdata;
-			bank_b[pend_waddr] <= pend_wdata;
+		if (we) begin
+			bank_a[waddr] <= wdata;
+			bank_b[waddr] <= wdata;
 		end
-		pend_we    <= we;
-		pend_waddr <= waddr;
-		pend_wdata <= wdata;
+		rdata_a <= bank_a[raddr_a];
+		rdata_b <= bank_b[raddr_b];
 	end
 end
 

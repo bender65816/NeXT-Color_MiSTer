@@ -187,6 +187,7 @@ module tc_tdma
 	input             er_eof,        // pulse: the frame is in memory (saved limit, interrupt)
 	input             er_full,       // pulse: Next reached Limit inside a frame (interrupt)
 	output reg  [3:0] er_nibble,     // the saved nibble ($02006007, ethernet.c:600)
+	output            er_unarmed,    // COMPLETE && !SUPDATE (ISR has not re-chained yet)
 
 	// sound out channel client port (tc_kms so_*): memory -> sound box
 	input             so_req,        // level: read the longword at Next
@@ -298,6 +299,8 @@ reg [31:0] l_next, l_limit;                      // laser printer
 reg [31:0] p_next, p_limit;                      // DSP
 reg [31:0] en_rx_saved_limit;                    // dma.c:852, read at $02004050
 
+reg        er_reirq;                             // 1-cycle re-edge pulse on late EN_RX ISR chain
+
 wire [31:0] t_end = {2'b00, t_limit[29:0]};      // ENADDR(limit), dma.c:798
 
 assign sc_enable   = c_en[C_SCSI];
@@ -318,6 +321,7 @@ assign et_room     = !t_d[32] && (t_d[31:0] != 32'd0);
 assign et_eop      = t_limit[31];
 assign er_enable   = c_en[C_ENRX];
 assign er_room     = r_next < r_limit;
+assign er_unarmed  = c_cmp[C_ENRX] && !c_sup[C_ENRX];
 // sound out, in longwords (dma.c:701-706): words left = Limit - Next
 wire [30:0] o_d    = {1'b0, o_limit[31:2]} - {1'b0, o_next[31:2]};
 wire        o_lt   = !o_d[30] && (o_d[29:0] != 30'd0);     // Next < Limit
@@ -348,7 +352,7 @@ assign int_snd_in_dma  = c_cmp[C_SNDIN];
 assign int_printer_dma = c_cmp[C_PRINTER];
 assign int_dsp_dma     = c_cmp[C_DSP];
 assign int_en_tx_dma   = c_cmp[C_ENTX];
-assign int_en_rx_dma   = c_cmp[C_ENRX];
+assign int_en_rx_dma   = c_cmp[C_ENRX] & ~er_reirq;
 
 // BUFRESET on the SCSI CSR, or a write to the SCSI init register
 // (dma_initialize_buffer, dma.c:152-161).  Combinational so that tc_scsi
@@ -566,6 +570,7 @@ always @(posedge clk) begin : engine
 	lp_ack <= 1'b0;
 	dd_ack <= 1'b0;
 	dd_blkend <= 1'b0;
+	er_reirq <= 1'b0;
 	if (reset) begin
 		// DMA_Reset (dma.c:1226): every CSR cleared
 		c_en <= 8'd0; c_sup <= 8'd0; c_cmp <= 8'd0; c_bex <= 8'd0; c_dir <= 8'd0;
@@ -899,6 +904,7 @@ always @(posedge clk) begin : engine
 					c_en[ch]  <= 1'b0;
 					c_sup[ch] <= 1'b0;
 					c_cmp[ch] <= 1'b0;
+					c_bex[ch] <= 1'b0;
 					// a sound word in flight is dropped (the mono core's
 					// dma_cancelled); Next stays where the reset found it
 					if (ch == C_SNDOUT && m_req && m_owner == O_SNDO && !m_ack && !m_err)
@@ -910,25 +916,39 @@ always @(posedge clk) begin : engine
 					if (ch == C_DSP && m_req && m_owner == O_DSP && !m_ack && !m_err)
 						p_cancel <= 1'b1;
 				end
-				if (wcmd[1]) c_sup[ch] <= 1'b1;         // SETSUPDATE
-				if (wcmd[0]) begin                      // SETENABLE
-					if (ch == C_SCSI && (s_next[1:0] != 2'd0 || s_limit[3:0] != 4'd0)) begin
-						c_en[C_SCSI]  <= 1'b0;
-						c_cmp[C_SCSI] <= 1'b1;
-						c_bex[C_SCSI] <= 1'b1;
-						ev[C_SCSI] = 1'b1;
-					end
-					else if (ch == C_PRINTER && (l_next[1:0] != 2'd0 || l_limit[1:0] != 2'd0)) begin
-						c_en[C_PRINTER]  <= 1'b0;
-						c_cmp[C_PRINTER] <= 1'b1;
-						c_bex[C_PRINTER] <= 1'b1;
-						ev[C_PRINTER] = 1'b1;
-					end
-					else c_en[ch] <= 1'b1;
+				else if (ch == C_ENRX && wcmd[1] && wcmd[3] && !wcmd[0] &&
+				         c_cmp[C_ENRX] && !c_en[C_ENRX] && !ev[C_ENRX]) begin
+					// Late ISR chain race recovery: Buffer 2 completed while Buffer 1's
+					// _dma_intr was preparing Buffer 3 (SETSUPDATE | CLRCOMPLETE).
+					// Promote Start/Stop immediately and re-edge INT_EN_RX_DMA for Buffer 2.
+					r_next        <= r_start;
+					r_limit       <= r_stop;
+					c_en[C_ENRX]  <= 1'b1;
+					c_sup[C_ENRX] <= 1'b0;
+					c_cmp[C_ENRX] <= 1'b1;
+					er_reirq      <= 1'b1;
 				end
-				// CLRCOMPLETE, conditional (see the header)
-				if (wcmd[3] && (c_en[ch] || wcmd[0]) && !ev[ch])
-					c_cmp[ch] <= 1'b0;
+				else begin
+					if (wcmd[1]) c_sup[ch] <= 1'b1;         // SETSUPDATE
+					if (wcmd[0]) begin                      // SETENABLE
+						if (ch == C_SCSI && (s_next[1:0] != 2'd0 || s_limit[3:0] != 4'd0)) begin
+							c_en[C_SCSI]  <= 1'b0;
+							c_cmp[C_SCSI] <= 1'b1;
+							c_bex[C_SCSI] <= 1'b1;
+							ev[C_SCSI] = 1'b1;
+						end
+						else if (ch == C_PRINTER && (l_next[1:0] != 2'd0 || l_limit[1:0] != 2'd0)) begin
+							c_en[C_PRINTER]  <= 1'b0;
+							c_cmp[C_PRINTER] <= 1'b1;
+							c_bex[C_PRINTER] <= 1'b1;
+							ev[C_PRINTER] = 1'b1;
+						end
+						else c_en[ch] <= 1'b1;
+					end
+					// CLRCOMPLETE, conditional (see the header)
+					if (wcmd[3] && (c_en[ch] || wcmd[0]) && !ev[ch])
+						c_cmp[ch] <= 1'b0;
+				end
 			end
 			if (is_ptr && !ss_hit) begin
 				case (ch)

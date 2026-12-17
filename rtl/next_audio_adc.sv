@@ -13,6 +13,7 @@ module next_audio_adc #(
 )(
 	input                    clk,
 	input                    reset,
+	input              [1:0] boost,
 	inout              [3:0] ADC_BUS,
 	output reg signed [15:0] audio_in,
 	output reg signed [15:0] audio_in_wb
@@ -106,11 +107,14 @@ reg         [8:0] write_pos, filled, base, available, tap;
 (* ramstyle = "M10K" *)              reg signed [17:0] coef_rom [0:255];
 
 reg               busy, read_valid, read_last, read_present, product_valid, product_last;
+reg               acc_clear;
 reg signed [12:0] sample_q;
 reg signed [17:0] coefficient_q;
 reg signed [30:0] product;
 reg signed [39:0] accumulator;
-wire signed [39:0] sum = accumulator + {{9{product[30]}}, product};
+wire signed [12:0] sample_eff = read_present ? sample_q : 13'sd0;
+wire signed [39:0] acc_in     = acc_clear ? 40'sd0 : accumulator;
+wire signed [39:0] sum        = acc_in + {{9{product[30]}}, product};
 
 integer ci;
 initial begin
@@ -158,14 +162,34 @@ initial begin
 	coef_rom[160] =  18'sd60224;
 end
 
-function automatic signed [15:0] pcm_clip(input signed [39:0] value);
+function automatic signed [15:0] pcm_clip(input signed [39:0] value, input [1:0] gain_sel);
 	reg signed [40:0] rounded;
 	begin
-		// Q19 filter gain and x8 PCM scaling: shift 16, round half away from 0, saturate.
-		rounded = ($signed({value[39], value}) + (value[39] ? 41'sd32767 : 41'sd32768)) >>> 16;
+		// Q19 filter gain: 0 = 0 dB (>>>15), 1 = +6 dB (>>>14), 2 = +12 dB (>>>13), 3 = -6 dB (>>>16)
+		case (gain_sel)
+			2'd0: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd16383 : 41'sd16384)) >>> 15;
+			2'd1: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd8191  : 41'sd8192))  >>> 14;
+			2'd2: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd4095  : 41'sd4096))  >>> 13;
+			2'd3: rounded = ($signed({value[39], value}) + (value[39] ? 41'sd32767 : 41'sd32768)) >>> 16;
+		endcase
 		if (rounded > 41'sd32767) pcm_clip = 16'sh7fff;
 		else if (rounded < -41'sd32768) pcm_clip = 16'sh8000;
 		else pcm_clip = rounded[15:0];
+	end
+endfunction
+
+function automatic signed [15:0] wb_clip(input signed [13:0] wbs, input [1:0] gain_sel);
+	reg signed [18:0] scaled;
+	begin
+		case (gain_sel)
+			2'd0: scaled = $signed({{2{wbs[13]}}, wbs, 3'b000});
+			2'd1: scaled = $signed({wbs[13],      wbs, 4'b0000});
+			2'd2: scaled = $signed({              wbs, 5'b00000});
+			2'd3: scaled = $signed({{3{wbs[13]}}, wbs, 2'b00});
+		endcase
+		if (scaled > 19'sd32767) wb_clip = 16'sh7fff;
+		else if (scaled < -19'sd32768) wb_clip = 16'sh8000;
+		else wb_clip = scaled[15:0];
 	end
 endfunction
 
@@ -178,12 +202,20 @@ always @(posedge clk) if (busy) begin
 end
 
 always @(posedge clk) begin
+	if (read_valid) begin
+		product      <= sample_eff * coefficient_q;
+		product_last <= read_last;
+	end
+	if (product_valid) begin
+		accumulator <= sum;
+	end
+
 	if (reset) begin
 		sync_d <= 0; warmup <= 0; have_bias <= 0; bias <= 0; count <= 0;
 		write_pos <= 0; filled <= 0; base <= 0; available <= 0; tap <= 0;
 		busy <= 0; read_valid <= 0; read_last <= 0; read_present <= 0;
-		product_valid <= 0; product_last <= 0; product <= 0;
-		accumulator <= 0; audio_in <= 0; prev_centered <= 0; audio_in_wb <= 0;
+		product_valid <= 0; acc_clear <= 1'b1;
+		audio_in <= 0; prev_centered <= 0; audio_in_wb <= 0;
 	end else begin
 		sync_d        <= raw_sync;
 		read_valid    <= busy;
@@ -194,13 +226,9 @@ always @(posedge clk) begin
 			if (tap == 9'd320) busy <= 0;
 			else tap <= tap + 9'd1;
 		end
-		if (read_valid) begin
-			product      <= read_present ? (sample_q * coefficient_q) : 31'sd0;
-			product_last <= read_last;
-		end
 		if (product_valid) begin
-			accumulator <= sum;
-			if (product_last) audio_in <= pcm_clip(sum);
+			acc_clear <= 1'b0;
+			if (product_last) audio_in <= pcm_clip(sum, boost);
 		end
 		if (sync_d != raw_sync) begin
 			// The toggle starts a conversion; raw is the preceding result.
@@ -209,7 +237,7 @@ always @(posedge clk) begin
 			else begin
 				bias <= bias + (bias_error >>> 10);
 				prev_centered <= centered;
-				audio_in_wb   <= $signed({wb_sum, 2'b00});
+				audio_in_wb   <= wb_clip(wb_sum, boost);
 				history[write_pos] <= centered;
 				write_pos <= write_pos + 9'd1;
 				if (filled < 9'd321) filled <= filled + 9'd1;
@@ -217,7 +245,7 @@ always @(posedge clk) begin
 				if (count == 3'd7) begin
 					base <= write_pos;
 					available <= (filled < 9'd321) ? (filled + 9'd1) : filled;
-					tap <= 0; accumulator <= 0; busy <= 1'b1;
+					tap <= 0; acc_clear <= 1'b1; busy <= 1'b1;
 				end
 			end
 		end
