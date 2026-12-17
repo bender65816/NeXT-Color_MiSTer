@@ -46,7 +46,6 @@ module emu
 
 // ADC_BUS is driven by next_audio_adc below
 // serial ports: see "Serial ports, MT32-pi" below
-assign {UART_RTS, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
 assign VGA_SL = 0;
@@ -144,8 +143,10 @@ localparam CONF_STR = {
 	"h1P4R[40],Reset Hanging Notes;",
 
 	"P5O[8:6],Boot device,SCSI disk,Prompt,Network,Floppy;",
+	"P5O[17],Boot display,Graphical,Verbose;",
 	"P5O[5],Self test,On,Off;",
 	"P5O[15],DSP memory,24KB,96KB;",
+	"P5O[19:18],Laser Printer,Letter,A4,Off;",
 	"P5-;",
 	"P5SC6,NVRBINRAM,NVRAM;",
 	"P5R[13],Save NVRAM;",
@@ -170,6 +171,8 @@ localparam CONF_STR = {
 
 // serial ports and the MT32-pi (driven in "Serial ports, MT32-pi" below)
 wire scc_txd_a, scc_rxd_a, scc_txd_b, scc_rxd_b;
+wire scc_cts_a_n, scc_dcd_a_n, scc_rts_a_n, scc_dtr_a_n;
+wire scc_cts_b_n, scc_dcd_b_n, scc_rts_b_n, scc_dtr_b_n;
 wire mt32_newmode, mt32_available;
 reg        mt32_info_req;
 reg  [7:0] mt32_info_disp;
@@ -258,9 +261,9 @@ assign LED_DISK = {1'b0, sd_busy | sd_ack_v[4] | sd_ack_v[6]};
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
-localparam CLK_SYS_HZ = 26000000;   // rtl/pll/pll_0002.v outclk_0
+localparam CLK_SYS_HZ = 28000000;   // rtl/pll/pll_0002.v outclk_0
 
-wire clk_sys, clk_ram, clk_cpu, pll_locked;
+wire clk_sys, clk_ram, clk_ram_ph, clk_cpu, pll_locked;
 pll pll
 (
 	.refclk(CLK_50M),
@@ -268,6 +271,7 @@ pll pll
 	.outclk_0(clk_sys),
 	.outclk_1(clk_ram),
 	.outclk_2(clk_cpu),
+	.outclk_3(clk_ram_ph),
 	.locked(pll_locked)
 );
 
@@ -291,11 +295,23 @@ pll_vid pllv
 wire rom_index = (ioctl_index == 16'd0) || (ioctl_index[5:0] == 6'd1);
 reg  rom_loaded = 0;
 reg  rom_dl_d   = 0;
-reg  [7:0] rom_even = 0;      // the even byte of the halfword being loaded
+reg  [7:0] rom_even = 0;
+reg [47:0] rom_mac  = 48'd0;
 always @(posedge clk_sys) begin
 	rom_dl_d <= ioctl_download && rom_index;
 	if (rom_dl_d && !(ioctl_download && rom_index)) rom_loaded <= 1;
 	if (ioctl_wr && !ioctl_addr[0]) rom_even <= ioctl_dout;
+	if (ioctl_download && rom_index && ioctl_wr) begin
+		case (ioctl_addr)
+			27'd8:  rom_mac[47:40] <= ioctl_dout;
+			27'd9:  rom_mac[39:32] <= ioctl_dout;
+			27'd10: rom_mac[31:24] <= ioctl_dout;
+			27'd11: rom_mac[23:16] <= ioctl_dout;
+			27'd12: rom_mac[15:8]  <= ioctl_dout;
+			27'd13: rom_mac[7:0]   <= ioctl_dout;
+			default: ;
+		endcase
+	end
 end
 
 
@@ -328,8 +344,8 @@ end
 // cfg_pending ("Changes pending", menumask bit 0): a latched field differs.
 reg [125:0] cfg = 126'd0;
 always @(posedge clk_sys) if (config_reset) cfg <= status[125:0];
-assign cfg_pending = {status[8:3], status[15], status[57:55], status[125:121]} !=
-                     {cfg[8:3],    cfg[15],    cfg[57:55],    cfg[125:121]};
+assign cfg_pending = {status[8:3], status[15], status[17], status[57:55], status[125:121]} !=
+                     {cfg[8:3],    cfg[15],    cfg[17],    cfg[57:55],    cfg[125:121]};
 
 // Network interface: OSD order eth0, None, eth1, macvlan, tap0 -> Main's
 // NB_MODE_ 1, 0, 2, 3, 4 (support/next/next_enet.cpp).
@@ -353,19 +369,19 @@ wire [1:0] mem_max  = !sdram_sz[15]          ? 2'd3 :
 wire [1:0] mem_rank = (mem_want > mem_max) ? mem_max : mem_want;
 
 // Machine configuration, sampled while the machine is in reset.
-reg  [1:0] ram_cfg  = 2'd0;
-reg        pot_on   = 1'b1;
-reg [95:0] boot_cmd = 96'd0;
+reg  [1:0] ram_cfg     = 2'd0;
+reg        pot_on      = 1'b1;
+reg        verbose_pot = 1'b0;
+reg [95:0] boot_cmd    = 96'd0;
 always @(posedge clk_sys) if (config_reset) begin
-	// rank 1, 2, 3, 0 (32, 64, 128, 16 MB) -> ram_cfg 3, 0, 1, 2 (0 = 64 MB,
-	// 1 = 128 MB, 2 = 16 MB, 3 = 32 MB, rtl/tc_mccs1850.sv)
-	ram_cfg <= mem_rank - 2'd2;
-	pot_on  <= ~status[5];
-	case (status[8:6])                      // OSD order: SCSI disk, Prompt, Network, Floppy
+	ram_cfg     <= mem_rank - 2'd2;
+	pot_on      <= ~status[5];
+	verbose_pot <= status[17];
+	case (status[8:6])
 	3'd0:    boot_cmd <= {"sd", 80'd0};
 	3'd2:    boot_cmd <= {"en", 80'd0};
 	3'd3:    boot_cmd <= {"fd", 80'd0};
-	default: boot_cmd <= 96'd0;             // empty: the ROM stops at NeXT>
+	default: boot_cmd <= 96'd0;
 	endcase
 end
 
@@ -423,8 +439,12 @@ wire [127:0] mem_vline_data;
 wire [31:0] tmc_hreg, tmc_vreg;
 wire        video_enable;
 wire   [2:0] pal_we;
-wire   [3:0] pal_n;
+wire   [9:0] pal_n;
 wire   [7:0] pal_d;
+wire         wtt_we;
+wire   [3:0] wtt_n;
+wire  [23:0] wtt_d;
+wire  [20:0] bt_cfg;
 wire        vbl_pulse;
 wire        led;
 
@@ -493,13 +513,14 @@ always @(posedge clk_sys) begin
 	end
 end
 
-wire signed [15:0] adc_audio_in;
+wire signed [15:0] adc_audio_in, adc_audio_in_wb;
 next_audio_adc #(.CLK_REAL_HZ(CLK_SYS_HZ)) adc_input
 (
 	.clk(clk_sys),
 	.reset(reset),
 	.ADC_BUS(ADC_BUS),
-	.audio_in(adc_audio_in)
+	.audio_in(adc_audio_in),
+	.audio_in_wb(adc_audio_in_wb)
 );
 
 tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
@@ -511,6 +532,8 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.config_reset(config_reset),
 	.ram_cfg(ram_cfg),
 	.dsp_ram96(cfg[15]),
+	.printer_en(status[19:18] != 2'd2),
+	.printer_a4(status[19:18] == 2'd1),
 
 	.mem_req(mem_req),
 	.mem_write(mem_write),
@@ -542,6 +565,10 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 
 	.ps2_key(kbd_key),
@@ -550,6 +577,8 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 	.osd_nmi(osd_nmi),
 	.timestamp(timestamp),
 	.pot_on(pot_on),
+	.verbose_pot(verbose_pot),
+	.rom_mac(rom_mac),
 	.boot_cmd(boot_cmd),
 	.nv_present(nv_mounted),
 	.nv_load_start(nv_load_start),
@@ -591,12 +620,21 @@ tc_machine #(.CLK_HZ(CLK_SYS_HZ)) machine
 
 	.scc_txd_a(scc_txd_a),
 	.scc_rxd_a(scc_rxd_a),
+	.scc_cts_a_n(scc_cts_a_n),
+	.scc_dcd_a_n(scc_dcd_a_n),
+	.scc_rts_a_n(scc_rts_a_n),
+	.scc_dtr_a_n(scc_dtr_a_n),
 	.scc_txd_b(scc_txd_b),
 	.scc_rxd_b(scc_rxd_b),
+	.scc_cts_b_n(scc_cts_b_n),
+	.scc_dcd_b_n(scc_dcd_b_n),
+	.scc_rts_b_n(scc_rts_b_n),
+	.scc_dtr_b_n(scc_dtr_b_n),
 
 	.led(led),
 	.reset_req(reset_req),
 	.audio_in(status[16] ? adc_audio_in : 16'sd0),
+	.audio_in_wb(status[16] ? adc_audio_in_wb : 16'sd0),
 	.audio_l(audio_l), .audio_r(audio_r),
 
 	.dbg_berr(),
@@ -663,6 +701,7 @@ tc_memsys #(.RAM_HZ(3 * CLK_SYS_HZ)) memsys
 (
 	.clk_sys(clk_sys),
 	.clk_ram(clk_ram),
+	.clk_ram_ph(clk_ram_ph),
 	.clk_vid(clk_vid),
 	.reset(reset),
 	.reset_vid(vrst),
@@ -707,6 +746,10 @@ tc_memsys #(.RAM_HZ(3 * CLK_SYS_HZ)) memsys
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 	.vga_r(vga_r),
 	.vga_g(vga_g),
@@ -769,9 +812,15 @@ wire        mt32_midi_rx;
 wire [15:0] mt32_i2s_l, mt32_i2s_r;
 wire  [7:0] mt32_mode, mt32_rom, mt32_sf;
 
-assign UART_TXD  = uart_b ? scc_txd_b : scc_txd_a;
-assign scc_rxd_a = !uart_b ? UART_RXD : (mt32_use && mt32_a)  ? mt32_midi_rx : 1'b1;
-assign scc_rxd_b =  uart_b ? UART_RXD : (mt32_use && !mt32_a) ? mt32_midi_rx : 1'b1;
+assign UART_TXD    = uart_b ? scc_txd_b   : scc_txd_a;
+assign UART_RTS    = uart_b ? scc_rts_b_n : scc_rts_a_n;
+assign UART_DTR    = uart_b ? scc_dtr_b_n : scc_dtr_a_n;
+assign scc_rxd_a   = !uart_b ? UART_RXD : (mt32_use && mt32_a)  ? mt32_midi_rx : 1'b1;
+assign scc_rxd_b   =  uart_b ? UART_RXD : (mt32_use && !mt32_a) ? mt32_midi_rx : 1'b1;
+assign scc_cts_a_n = !uart_b ? UART_CTS : 1'b0;
+assign scc_dcd_a_n = !uart_b ? UART_DSR : 1'b0;
+assign scc_cts_b_n =  uart_b ? UART_CTS : 1'b0;
+assign scc_dcd_b_n =  uart_b ? UART_DSR : 1'b0;
 
 mt32pi mt32pi
 (
@@ -822,13 +871,56 @@ end
 // Audio: tc_kms's samples (clk_sys) are taken into CLK_AUDIO once they read
 // the same twice (they change at 44.1 kHz), and the MT32-pi's I2S (already
 // CLK_AUDIO) is added with saturation when it is in use.
-reg [15:0] kms_l1, kms_l2, kms_l, kms_r1, kms_r2, kms_r;
+localparam [31:0] AUD_RESAMP_SR = 32'd44100;
+reg [31:0] aud_sr_acc;
+wire [32:0] aud_sr_sum = {1'b0, aud_sr_acc} + {1'b0, AUD_RESAMP_SR};
+wire aud_sr_tick = (aud_sr_sum >= CLK_SYS_HZ);
+reg [31:0] aud_hold;
+reg        aud_tgl;
+always @(posedge clk_sys) begin
+	if (reset) begin
+		aud_sr_acc <= 32'd0;
+		aud_hold   <= 32'd0;
+		aud_tgl    <= 1'b0;
+	end else begin
+		aud_sr_acc <= aud_sr_tick ? (aud_sr_sum[31:0] - CLK_SYS_HZ) : aud_sr_sum[31:0];
+		if (aud_sr_tick) begin
+			aud_hold <= {audio_l, audio_r};
+			aud_tgl  <= ~aud_tgl;
+		end
+	end
+end
+
+reg        aud_tgl_meta;
+reg  [1:0] aud_tgl_s;
+reg signed [15:0] aud_prev_l, aud_curr_l, aud_prev_r, aud_curr_r;
+reg signed [15:0] kms_l, kms_r;
+reg [23:0] aud_ph;
 reg [15:0] mix_l, mix_r;
 always @(posedge CLK_AUDIO) begin
+	reg signed [16:0] diff_l, diff_r;
+	reg signed [32:0] prod_l, prod_r;
 	reg [16:0] sum_l, sum_r;
 
-	kms_l1 <= audio_l; kms_l2 <= kms_l1; if (kms_l1 == kms_l2) kms_l <= kms_l2;
-	kms_r1 <= audio_r; kms_r2 <= kms_r1; if (kms_r1 == kms_r2) kms_r <= kms_r2;
+	aud_tgl_meta <= aud_tgl;
+	aud_tgl_s    <= {aud_tgl_s[0], aud_tgl_meta};
+	if (aud_tgl_s[1] ^ aud_tgl_s[0]) begin
+		aud_prev_l <= aud_curr_l;
+		aud_prev_r <= aud_curr_r;
+		{aud_curr_l, aud_curr_r} <= aud_hold;
+		aud_ph <= 24'd0;
+	end else if (aud_ph <= 24'hFFFFFF - 24'd30105) begin
+		aud_ph <= aud_ph + 24'd30105;
+	end else begin
+		aud_ph <= 24'hFFFFFF;
+	end
+
+	diff_l = $signed({aud_curr_l[15], aud_curr_l}) - $signed({aud_prev_l[15], aud_prev_l});
+	diff_r = $signed({aud_curr_r[15], aud_curr_r}) - $signed({aud_prev_r[15], aud_prev_r});
+	prod_l = diff_l * $signed({1'b0, aud_ph[23:9]});
+	prod_r = diff_r * $signed({1'b0, aud_ph[23:9]});
+	kms_l <= aud_prev_l + 16'(prod_l >>> 15);
+	kms_r <= aud_prev_r + 16'(prod_r >>> 15);
 
 	sum_l = {kms_l[15], kms_l} + (mt32_use ? {mt32_i2s_l[15], mt32_i2s_l} : 17'd0);
 	sum_r = {kms_r[15], kms_r} + (mt32_use ? {mt32_i2s_r[15], mt32_i2s_r} : 17'd0);

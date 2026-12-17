@@ -66,7 +66,11 @@ module tc_dsp56k #(
 	input             dd_ack,
 	input       [7:0] dd_rdata,
 	input             dd_avail,     // ENABLE and Next < Limit
-	input             dd_blkend     // pulse: the channel reached Limit
+	input             dd_blkend,    // pulse: the channel reached Limit
+	// 44.1 kHz SSI digital audio in/out
+	input  signed [15:0] audio_in,
+	output reg signed [15:0] ssi_audio_l,
+	output reg signed [15:0] ssi_audio_r
 );
 
 // SCR2's DSP bits
@@ -98,7 +102,8 @@ wire        perx_rd, perx_wr, pery_rd, pery_wr;
 wire  [5:0] perx_addr, pery_addr;
 wire [23:0] perx_wdata, perx_rdata, pery_wdata, pery_rdata;
 wire        soft_reset, hc_ack;
-wire        int_host_rcv, int_host_trx, int_host_cmd, int_ssi_rcv, int_ssi_trx;
+wire        int_host_rcv, int_host_trx, int_host_cmd;
+wire        int_ssi_rcv, int_ssi_rcv_ex, int_ssi_trx, int_ssi_trx_ex;
 wire        msk_host_rcv, msk_host_trx, msk_host_cmd, msk_ssi_rcv, msk_ssi_trx;
 wire [23:0] ipr;
 wire  [4:0] hc_vector;
@@ -118,7 +123,8 @@ dsp56k_core u_core (
 	.pery_wdata(pery_wdata), .pery_rdata(pery_rdata),
 	.per_soft_reset(soft_reset),
 	.int_host_rcv(int_host_rcv), .int_host_trx(int_host_trx), .int_host_cmd(int_host_cmd),
-	.int_ssi_rcv(int_ssi_rcv), .int_ssi_trx(int_ssi_trx),
+	.int_ssi_rcv(int_ssi_rcv), .int_ssi_rcv_ex(int_ssi_rcv_ex),
+	.int_ssi_trx(int_ssi_trx), .int_ssi_trx_ex(int_ssi_trx_ex),
 	.msk_host_rcv(msk_host_rcv), .msk_host_trx(msk_host_trx), .msk_host_cmd(msk_host_cmd),
 	.msk_ssi_rcv(msk_ssi_rcv), .msk_ssi_trx(msk_ssi_trx),
 	.ipr(ipr), .hc_vector(hc_vector), .hc_ack(hc_ack),
@@ -134,11 +140,100 @@ wire  [2:0] dma_addr;
 reg   [2:0] dma_addr_q;          // the register of the byte in flight
 /* verilator lint_off UNUSEDSIGNAL */
 wire  [7:0] ivr;
-wire [15:0] ssi_tx_data;
-wire        ssi_tx_valid, ssi_hs_play_req;
+wire [23:0] ssi_tx_data;
+wire [15:0] ssi_cra, ssi_crb;
 /* verilator lint_on UNUSEDSIGNAL */
+wire        ssi_tx_valid, ssi_tx_frame;
 
-next_dsp_periph u_periph (
+//----------------------------------------------------------------------------
+// SSI serial clock & stereo CODEC framing (44.1 kHz external / CRA internal)
+//----------------------------------------------------------------------------
+wire        cra_psr  = ssi_cra[15];
+wire  [1:0] cra_wl   = ssi_cra[14:13];
+wire  [4:0] cra_dc   = ssi_cra[12:8];
+wire  [7:0] cra_pm   = ssi_cra[7:0];
+wire        crb_sckd = ssi_crb[5];
+wire        crb_mode = ssi_crb[11];
+wire        crb_te   = ssi_crb[12];
+wire        crb_re   = ssi_crb[13];
+wire        ssi_act  = crb_te || crb_re;
+
+localparam [24:0] SSI_SLOT_HZ = 25'd88200;
+localparam [24:0] CLK_HZ_25   = CLK_HZ[24:0];
+reg  [24:0] ext_acc;
+reg         ext_ch;
+wire [25:0] ext_sum      = {1'b0, ext_acc} + {1'b0, SSI_SLOT_HZ};
+wire        ext_tick     = (ext_sum >= {1'b0, CLK_HZ_25});
+wire        ext_slot_stb = ext_tick && (crb_mode || !ext_ch);
+wire        ext_frame    = !ext_ch;
+
+wire [11:0] int_div_top  = cra_psr ? {cra_pm, 4'b1111} : {3'b000, cra_pm, 1'b1};
+wire  [4:0] int_wl_top   = (cra_wl == 2'd0) ? 5'd7  :
+                           (cra_wl == 2'd1) ? 5'd11 :
+                           (cra_wl == 2'd2) ? 5'd15 : 5'd23;
+reg  [11:0] int_div;
+reg   [4:0] int_bit;
+reg   [4:0] int_slot;
+wire        int_sck_tick  = (int_div == 12'd0);
+wire        int_word_tick = int_sck_tick && (int_bit == 5'd0);
+wire        int_slot_stb  = int_word_tick && (crb_mode || (int_slot == 5'd0));
+wire        int_frame     = (int_slot == 5'd0);
+
+wire        ssi_slot_stb  = ssi_act && (crb_sckd ? int_slot_stb : ext_slot_stb);
+wire        ssi_frame     = crb_sckd ? int_frame : ext_frame;
+
+always @(posedge clk) begin
+	if (per_rst) begin
+		ext_acc <= 25'd0;
+		ext_ch  <= 1'b0;
+	end else if (ext_tick) begin
+		ext_acc <= ext_sum[24:0] - CLK_HZ_25;
+		ext_ch  <= ~ext_ch;
+	end else begin
+		ext_acc <= ext_sum[24:0];
+	end
+
+	if (per_rst || !ssi_act || !crb_sckd) begin
+		int_div  <= int_div_top;
+		int_bit  <= int_wl_top;
+		int_slot <= 5'd0;
+	end else if (int_sck_tick) begin
+		int_div <= int_div_top;
+		if (int_bit == 5'd0) begin
+			int_bit  <= int_wl_top;
+			int_slot <= (int_slot >= cra_dc) ? 5'd0 : (int_slot + 5'd1);
+		end else begin
+			int_bit <= int_bit - 5'd1;
+		end
+	end else begin
+		int_div <= int_div - 12'd1;
+	end
+end
+
+reg signed [15:0] ssi_stg_l;
+reg               ssi_got_l;
+always @(posedge clk) begin
+	if (per_rst || !crb_te) begin
+		ssi_audio_l <= 16'sd0;
+		ssi_audio_r <= 16'sd0;
+		ssi_stg_l   <= 16'sd0;
+		ssi_got_l   <= 1'b0;
+	end else if (ssi_tx_valid) begin
+		if (!crb_mode || (crb_sckd && cra_dc == 5'd0)) begin
+			ssi_audio_l <= $signed(ssi_tx_data[23:8]);
+			ssi_audio_r <= $signed(ssi_tx_data[23:8]);
+		end else if (ssi_tx_frame) begin
+			ssi_stg_l   <= $signed(ssi_tx_data[23:8]);
+			ssi_got_l   <= 1'b1;
+		end else if (ssi_got_l) begin
+			ssi_audio_l <= ssi_stg_l;
+			ssi_audio_r <= $signed(ssi_tx_data[23:8]);
+			ssi_got_l   <= 1'b0;
+		end
+	end
+end
+
+next_dsp_periph #(.ENABLE_SSI(1)) u_periph (
 	.clk(clk), .rst(per_rst),
 	.bus_stb(stb), .bus_we(we), .bus_addr2(addr2), .bus_be(be),
 	.bus_din(wdata), .bus_dout(bus_dout), .hreq(hreq), .ivr(ivr),
@@ -154,15 +249,15 @@ next_dsp_periph u_periph (
 	.pery_wdata(pery_wdata), .pery_rdata(pery_rdata),
 	.soft_reset(soft_reset), .hc_ack(hc_ack),
 	.int_host_rcv(int_host_rcv), .int_host_trx(int_host_trx), .int_host_cmd(int_host_cmd),
-	.int_ssi_rcv(int_ssi_rcv), .int_ssi_trx(int_ssi_trx),
+	.int_ssi_rcv(int_ssi_rcv), .int_ssi_rcv_ex(int_ssi_rcv_ex),
+	.int_ssi_trx(int_ssi_trx), .int_ssi_trx_ex(int_ssi_trx_ex),
 	.msk_host_rcv(msk_host_rcv), .msk_host_trx(msk_host_trx), .msk_host_cmd(msk_host_cmd),
 	.msk_ssi_rcv(msk_ssi_rcv), .msk_ssi_trx(msk_ssi_trx),
 	.ipr_out(ipr), .hc_vector(hc_vector),
-	// no SSI connector: the slot link is idle
-	.ssi_slot_stb(1'b0), .ssi_tx_en(1'b0), .ssi_frame(1'b0),
-	.ssi_rx_en(1'b0), .ssi_rx_frame(1'b0), .ssi_rx_data(16'd0),
+	.ssi_slot_stb(ssi_slot_stb), .ssi_tx_en(1'b1), .ssi_frame(ssi_frame),
+	.ssi_rx_en(1'b1), .ssi_rx_frame(ssi_frame), .ssi_rx_data({audio_in, 8'd0}),
 	.ssi_tx_data(ssi_tx_data), .ssi_tx_valid(ssi_tx_valid),
-	.ssi_hs_play_req(ssi_hs_play_req));
+	.ssi_tx_frame(ssi_tx_frame), .ssi_cra_o(ssi_cra), .ssi_crb_o(ssi_crb));
 
 // DSP_HandleHREQ: the host interrupt only in interrupt (PIO) mode
 assign int_dsp = (dma_mode == 2'd0 && hreq) || (txd_en && txd_low);

@@ -84,9 +84,10 @@ module next_ap68040
 	                                               //   line write's beats, on consecutive bus clocks
 )
 (
-	input         clk,            // the machine clock (tc_machine's side of every port)
-	input         clk_cpu,        // 2 x clk, edges aligned (CPU2X = 1; unused otherwise)
+	input         clk,
+	input         clk_cpu,
 	input         nreset,
+	input   [3:0] post_ram_en,
 
 	input   [2:0] ipl,            // active low
 	input         berr,           // single-cycle, the in-flight transaction
@@ -269,10 +270,23 @@ wire        c_berr = berr;
 // drives it (A, SIZ, TM and the first long word of D are valid with TS):
 // the buffer takes it and acknowledges in that clock, and TA follows at
 // once (zero wait states).  With the buffer full it waits in C_REQ.
-wire        a_post  = (a_o >= POST_LO) && (a_o < POST_HI);
+function automatic post_ok_fn(input [31:0] a, input [1:0] sz, input [3:0] r_en);
+	reg is_vram, is_ram, span_hi;
+	begin
+		is_vram = (a[31:24] == 8'h0C) && (a >= POST_LO) && (a < POST_HI);
+		is_ram  = (a[31:28] == 4'h0) && (a[27:25] >= 3'd2) && (a[27:25] <= 3'd5) &&
+		          r_en[a[26:25] - 2'd2] && (a >= POST_LO) && (a < POST_HI);
+		span_hi = (a[31:2] == (POST_HI[31:2] - 30'd1)) &&
+		          ((sz == SIZ_W && a[1:0] == 2'd3) || (sz == SIZ_L && a[1:0] != 2'd0));
+		post_ok_fn = (is_ram || is_vram) && !span_hi;
+	end
+endfunction
+
+wire        a_post  = post_ok_fn(a_o, siz, post_ram_en);
 wire        ts_post = (cst == C_IDLE) && !ts_n && !rw_n && (tt != 2'd3) && a_post;
 wire  [1:0] p_siz   = ts_post ? siz  : xsiz;
 wire [31:0] p_a     = ts_post ? a_o  : xa;
+wire        c_post  = post_ok_fn(c_addr, p_siz, post_ram_en);
 // C_WB: the beat on D with this clock's TA goes into the buffer (room for
 // it was checked when the TA was decided)
 wire        wb_push = (cst == C_WB) && wb_cap && !ta_n;
@@ -444,7 +458,7 @@ wombat_store_buffer #(.ENABLE(1), .POST_LO(POST_LO), .POST_HI(POST_HI)) store_bu
 	.clk(pclk),
 	.nreset(nrst_q),
 	.ce(bclk_en),
-	.buffer_writes(1'b1),
+	.buffer_writes(c_post),
 
 	.s_req(c_req),
 	.s_posted(1'b1),

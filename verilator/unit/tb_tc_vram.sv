@@ -40,6 +40,28 @@ wire [63:0] DDRAM_DOUT, DDRAM_DIN;
 wire  [7:0] vga_r, vga_g, vga_b;
 wire        vga_hs, vga_vs, vga_de, vbl_pulse;
 
+reg         dac_stb = 0, dac_we = 0;
+reg   [3:0] dac_be = 0;
+reg  [31:0] dac_wdata = 0;
+wire [31:0] dac_rdata;
+wire        dac_ack;
+wire  [2:0] pal_we;
+wire  [9:0] pal_n;
+wire  [7:0] pal_d;
+wire        wtt_we;
+wire  [3:0] wtt_n;
+wire [23:0] wtt_d;
+wire [20:0] bt_cfg;
+reg         dac_vbl = 0;
+
+tc_bt463 dac (
+	.clk(clk_sys), .reset(reset), .vbl_pulse(vbl_pulse | dac_vbl),
+	.stb(dac_stb), .we(dac_we), .be(dac_be), .wdata(dac_wdata),
+	.rdata(dac_rdata), .ack(dac_ack),
+	.pal_we(pal_we), .pal_n(pal_n), .pal_d(pal_d),
+	.wtt_we(wtt_we), .wtt_n(wtt_n), .wtt_d(wtt_d), .bt_cfg(bt_cfg)
+);
+
 tc_vram dut (
 	.clk_sys(clk_sys), .clk_ram(clk_ram), .clk_vid(clk_vid),
 	.reset(reset), .reset_vid(reset_vid), .ddr_hold(1'b0),
@@ -47,7 +69,9 @@ tc_vram dut (
 	.ack(ack), .rdata(rdata),
 	.wp_valid(wp_valid), .wp_addr(wp_addr), .wp_be(wp_be), .wp_data(wp_data), .wq_room(wq_room),
 	.hreg(32'h31048118), .vreg(32'h10430340), .video_enable(1'b1),
-	.pal_we(3'd0), .pal_n(4'd0), .pal_d(8'd0), .vbl_pulse(vbl_pulse),
+	.pal_we(pal_we), .pal_n(pal_n), .pal_d(pal_d),
+	.wtt_we(wtt_we), .wtt_n(wtt_n), .wtt_d(wtt_d), .bt_cfg(bt_cfg),
+	.vbl_pulse(vbl_pulse),
 	.vga_r(vga_r), .vga_g(vga_g), .vga_b(vga_b),
 	.vga_hs(vga_hs), .vga_vs(vga_vs), .vga_de(vga_de),
 	.DDRAM_BUSY(DDRAM_BUSY), .DDRAM_BURSTCNT(DDRAM_BURSTCNT), .DDRAM_ADDR(DDRAM_ADDR),
@@ -211,6 +235,54 @@ end
 integer c_idle, c_vid, d_idle, d_vid;
 localparam integer N = 4000;
 
+task automatic dac_bus(input bit w, input [3:0] b, input [31:0] d, output [31:0] q);
+	integer g;
+	begin
+		@(posedge clk_sys);
+		dac_stb <= 1; dac_we <= w; dac_be <= b; dac_wdata <= d;
+		@(posedge clk_sys);
+		dac_stb <= 0; dac_we <= 0; dac_be <= 0;
+		g = 0;
+		while (!dac_ack && g < 16) begin @(posedge clk_sys); g = g + 1; end
+		if (!dac_ack) begin $display("ERROR: dac_ack timeout"); errors = errors + 1; end
+		q = dac_rdata;
+	end
+endtask
+
+task automatic dac_addr(input [11:0] a);
+	reg [31:0] dummy;
+	dac_bus(1, 4'b1100, {a[7:0], 4'd0, a[11:8], 16'd0}, dummy);
+endtask
+
+task automatic dac_wreg(input [11:0] a, input [7:0] v);
+	reg [31:0] dummy;
+	dac_bus(1, 4'b1110, {a[7:0], 4'd0, a[11:8], v, 8'd0}, dummy);
+endtask
+
+task automatic dac_wwtt(input [3:0] idx_w, input [23:0] wv);
+	reg [31:0] dummy;
+	dac_addr({8'h30, idx_w});
+	dac_bus(1, 4'b0010, {16'd0, wv[7:0],   8'd0}, dummy);
+	dac_bus(1, 4'b0010, {16'd0, wv[15:8],  8'd0}, dummy);
+	dac_bus(1, 4'b0010, {16'd0, wv[23:16], 8'd0}, dummy);
+endtask
+
+task automatic dac_wpal(input [9:0] idx_p, input [7:0] r, input [7:0] g, input [7:0] b);
+	reg [31:0] dummy;
+	dac_addr({2'b00, idx_p});
+	dac_bus(1, 4'b0001, {24'd0, r}, dummy);
+	dac_bus(1, 4'b0001, {24'd0, g}, dummy);
+	dac_bus(1, 4'b0001, {24'd0, b}, dummy);
+endtask
+
+task automatic dac_wccr(input [1:0] idx_c, input [7:0] r, input [7:0] g, input [7:0] b);
+	reg [31:0] dummy;
+	dac_addr({10'h040, idx_c});
+	dac_bus(1, 4'b0010, {16'd0, r, 8'd0}, dummy);
+	dac_bus(1, 4'b0010, {16'd0, g, 8'd0}, dummy);
+	dac_bus(1, 4'b0010, {16'd0, b, 8'd0}, dummy);
+endtask
+
 initial begin
 	repeat (4) @(posedge clk_sys);
 	reset <= 0;
@@ -253,6 +325,80 @@ initial begin
 	if (acks != issued) begin
 		$display("ERROR: %0d acks for %0d requests", acks, issued);
 		errors = errors + 1;
+	end
+
+	begin : bt463_scanout_tests
+		reg [31:0] q32;
+		reg [23:0] cap [0:7];
+		integer px;
+
+		dac_addr(12'h200);
+		dac_bus(0, 4'b1110, 32'd0, q32);
+		if (q32[31:8] !== 24'h00022A) begin
+			$display("ERROR: Bt463 24-bit read addr+ID = %06X, expected 00022A", q32[31:8]);
+			errors = errors + 1;
+		end
+
+		dac_wccr(2'd2, 8'h12, 8'h34, 8'h56);
+		dac_addr(12'h102);
+		dac_bus(0, 4'b0010, 32'd0, q32);
+		if (q32[15:8] !== 8'h12) begin
+			$display("ERROR: CCR $102 readback R=%02X, expected 12", q32[15:8]);
+			errors = errors + 1;
+		end
+
+		dac_wreg(12'h201, 8'h44);
+		dac_wreg(12'h202, 8'h0A);
+		dac_wreg(12'h205, 8'hF0);
+		dac_wreg(12'h206, 8'hF0);
+		dac_wreg(12'h207, 8'hF0);
+		dac_wreg(12'h209, 8'hF0);
+
+		dac_wwtt(4'h0, 24'h000100);
+		dac_wwtt(4'h1, 24'h200100);
+		dac_wwtt(4'h2, 24'h000284);
+		dac_wwtt(4'h3, 24'h800100);
+		dac_wwtt(4'h4, 24'h01F304);
+
+		dac_wpal(10'h080, 8'hA1, 8'h00, 8'h00);
+		dac_wpal(10'h040, 8'h00, 8'hB2, 8'h00);
+		dac_wpal(10'h020, 8'h00, 8'h00, 8'hC3);
+		dac_wpal(10'h180, 8'h11, 8'h00, 8'h00);
+		dac_wpal(10'h140, 8'h00, 8'h22, 8'h00);
+		dac_wpal(10'h120, 8'h00, 8'h00, 8'h33);
+		dac_wpal(10'h005, 8'hDE, 8'hAD, 8'hBE);
+		dac_wpal(10'h204, 8'h77, 8'h88, 8'h99);
+		dac_wccr(2'd0,    8'hCA, 8'hFE, 8'h01);
+
+		beat(1, 19'd0, 4'hF, {16'h8420, 16'h8421}, q32);
+		beat(1, 19'd1, 4'hF, {16'h5002, 16'h9633}, q32);
+		beat(1, 19'd2, 4'hF, {16'h123E, 16'h5404}, q32);
+
+		@(posedge vbl_pulse);
+		while (!vga_de) @(negedge clk_vid);
+		for (px = 0; px < 6; px = px + 1) begin
+			cap[px] = {vga_r, vga_g, vga_b};
+			@(negedge clk_vid);
+		end
+
+		if (cap[0] !== 24'hA1B2C3) begin $display("ERROR: WTT0 truecolor = %06X, exp A1B2C3", cap[0]); errors = errors + 1; end
+		if (cap[1] !== 24'h112233) begin $display("ERROR: WTT1 bank1     = %06X, exp 112233", cap[1]); errors = errors + 1; end
+		if (cap[2] !== 24'hDEADBE) begin $display("ERROR: WTT2 pseudocol = %06X, exp DEADBE", cap[2]); errors = errors + 1; end
+		if (cap[3] !== 24'h906030) begin $display("ERROR: WTT3 bypass    = %06X, exp 906030", cap[3]); errors = errors + 1; end
+		if (cap[4] !== 24'hCAFE01) begin $display("ERROR: WT=E cursor0   = %06X, exp CAFE01", cap[4]); errors = errors + 1; end
+		if (cap[5] !== 24'h778899) begin $display("ERROR: WTT4 overlay   = %06X, exp 778899", cap[5]); errors = errors + 1; end
+
+		repeat (15) begin
+			@(posedge clk_sys); dac_vbl <= 1;
+			@(posedge clk_sys); dac_vbl <= 0;
+		end
+		@(posedge vbl_pulse);
+		while (!vga_de) @(negedge clk_vid);
+		cap[0] = {vga_r, vga_g, vga_b};
+		if (cap[0] !== 24'h00B2C3) begin
+			$display("ERROR: blink-off R plane = %06X, exp 00B2C3", cap[0]);
+			errors = errors + 1;
+		end
 	end
 
 	$display("write queue: deepest %0d of 8, %0d clk_sys with a write waiting on a full queue", wq_max, wq_full_cyc);

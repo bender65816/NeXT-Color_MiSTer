@@ -57,6 +57,35 @@ if {$ntc_cpu_clk ne "" && $ntc_sys_clk ne ""} {
 }
 
 # ----------------------------------------------------------------------------
+# External MiSTer SDR SDRAM (rtl/sdram.sv, phase-shifted outclk_3 -> SDRAM_CLK)
+# ----------------------------------------------------------------------------
+# outclk_3 (clk_ram_ph) lags clk_ram (outclk_1) by +2.976 ns (+90 deg = 5 VCO
+# half-taps @ 840 MHz) and drives SDRAM_CLK via altddio_out (datain_h=1, l=0),
+# expanding the CL=2 read capture window into FAST_INPUT_REGISTER dout[*] to
+# 8.93 ns while keeping +2.5 ns command/write setup at the SDRAM pins.
+# All SDRAM_* registers are locked in dedicated I/O silicon (sys/sys.tcl
+# FAST_INPUT_REGISTER / FAST_OUTPUT_REGISTER / FAST_OUTPUT_ENABLE_REGISTER),
+# so cut un-routable external pad paths to keep Fitter effort on fabric timing.
+# ----------------------------------------------------------------------------
+set ntc_ram_ph_pin [get_pins {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}]
+if {[get_collection_size $ntc_ram_ph_pin] > 0} {
+	create_generated_clock -name SDRAM_CLK -source $ntc_ram_ph_pin [get_ports {SDRAM_CLK}]
+	set_clock_groups -exclusive \
+		-group [get_clocks {SDRAM_CLK emu|pll|pll_inst|altera_pll_i|*[*].*|divclk}] \
+		-group [get_clocks {emu|pllv|*|divclk}] \
+		-group [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}] \
+		-group [get_clocks {pll_audio|pll_audio_inst|altera_pll_i|*[0].*|divclk}] \
+		-group [get_clocks {spi_sck}] \
+		-group [get_clocks {hdmi_sck}] \
+		-group [get_clocks {*|h2f_user0_clk}] \
+		-group [get_clocks {FPGA_CLK1_50}] \
+		-group [get_clocks {FPGA_CLK2_50}] \
+		-group [get_clocks {FPGA_CLK3_50}]
+	set_false_path -from [get_ports {SDRAM_DQ[*]}]
+	set_false_path -to   [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQML SDRAM_DQMH SDRAM_nCS SDRAM_nRAS SDRAM_nCAS SDRAM_nWE SDRAM_CKE SDRAM_DQ[*]}]
+}
+
+# ----------------------------------------------------------------------------
 # LTC2308 ADC interface (rtl/next_audio_adc.sv, SCK_DIV=2, LONG_CONVST=1)
 # ----------------------------------------------------------------------------
 set_max_delay 18.000 -from [get_ports ADC_SDO]

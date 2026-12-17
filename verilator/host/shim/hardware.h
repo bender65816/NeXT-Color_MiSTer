@@ -3,5 +3,6 @@
 #define HARDWARE_H
 
 void diskled_on();
+unsigned long GetTimer(unsigned long offset);
 
 #endif

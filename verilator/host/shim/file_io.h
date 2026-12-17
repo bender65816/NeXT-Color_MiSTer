@@ -17,6 +17,7 @@ struct fileTYPE
 int  FileOpen(fileTYPE *f, const char *name, int mode = 0);
 int  FileSeek(fileTYPE *f, int64_t offset, int origin);
 int  FileReadAdv(fileTYPE *f, void *buf, int length, int failres = 0);
+int  FileWriteAdv(fileTYPE *f, const void *buf, int length, int failres = 0);
 void FileClose(fileTYPE *f);
 
 #endif

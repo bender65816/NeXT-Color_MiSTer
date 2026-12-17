@@ -54,6 +54,8 @@ module tc_machine
 	//   0 = 64 MB (2 x 32)  1 = 128 MB (4 x 32)  2 = 16 MB (2 x 8)  3 = 32 MB (1 x 32)
 	input   [1:0] ram_cfg,
 	input         dsp_ram96,              // 0 = 24 KB (8K words), 1 = 96 KB (32K words) DSP SRAM
+	input         printer_en,             // 1 = virtual NeXT Laser Printer online, 0 = off
+	input         printer_a4,             // 0 = US Letter, 1 = A4 cassette
 
 	// platform memory beat port
 	output            mem_req,
@@ -87,10 +89,14 @@ module tc_machine
 	output     [31:0] tmc_hreg,
 	output     [31:0] tmc_vreg,
 	output            video_enable,
-	output      [2:0] pal_we,           // Bt463 display-palette writes (R, G, B one-hot)
-	output      [3:0] pal_n,
+	output      [2:0] pal_we,
+	output      [9:0] pal_n,
 	output      [7:0] pal_d,
-	input             vbl_pulse,          // clk domain, one pulse per frame
+	output            wtt_we,
+	output      [3:0] wtt_n,
+	output     [23:0] wtt_d,
+	output     [20:0] bt_cfg,
+	input             vbl_pulse,
 
 	// peripherals
 	input      [10:0] ps2_key,
@@ -98,8 +104,10 @@ module tc_machine
 	input             osd_power,          // OSD P1 buttons: one-cycle pulses
 	input             osd_nmi,
 	input      [32:0] timestamp,
-	input             pot_on,             // NVRAM default: power-on test
-	input      [95:0] boot_cmd,           // NVRAM default: boot command
+	input             pot_on,
+	input             verbose_pot,
+	input      [47:0] rom_mac,
+	input      [95:0] boot_cmd,
 	// persistent NVRAM load/save port (HPS SD slot 6, clk domain)
 	input             nv_present,
 	input             nv_load_start,
@@ -155,14 +163,23 @@ module tc_machine
 	// and the MT32-pi
 	output            scc_txd_a,
 	input             scc_rxd_a,
+	input             scc_cts_a_n,
+	input             scc_dcd_a_n,
+	output            scc_rts_a_n,
+	output            scc_dtr_a_n,
 	output            scc_txd_b,
 	input             scc_rxd_b,
+	input             scc_cts_b_n,
+	input             scc_dcd_b_n,
+	output            scc_rts_b_n,
+	output            scc_dtr_b_n,
 
 	output            led,
 	output            reset_req,          // KMS magic reset: the top resets the machine
 
-	// sound in (next_audio_adc) and sound out (tc_kms + next_cd_audio)
+	// sound in (next_audio_adc) and sound out (tc_kms + next_cd_audio + tc_dsp56k SSI)
 	input signed [15:0] audio_in,
+	input signed [15:0] audio_in_wb,
 	output     [15:0] audio_l,
 	output     [15:0] audio_r,
 
@@ -252,12 +269,13 @@ endfunction
 
 // Device page table (Previous ioMemTabTurbo.c, address masks in comments).
 // o = offset in the 128 KB page, longword granular.
-localparam [3:0] D_NONE = 4'd0, D_DMA = 4'd1, D_ENET = 4'd2, D_INTS = 4'd3,
-                 D_INTM = 4'd4, D_ZERO = 4'd5, D_SCR1 = 4'd6, D_SCR2 = 4'd7,
-                 D_KMS = 4'd8, D_ESP = 4'd9, D_FLP = 4'd10, D_HCLK = 4'd11,
-                 D_SCC = 4'd12, D_EVC = 4'd13, D_DAC = 4'd14, D_DSP = 4'd15;
+localparam [4:0] D_NONE = 5'd0,  D_DMA  = 5'd1,  D_ENET = 5'd2,  D_INTS = 5'd3,
+                 D_INTM = 5'd4,  D_ZERO = 5'd5,  D_SCR1 = 5'd6,  D_SCR2 = 5'd7,
+                 D_KMS  = 5'd8,  D_ESP  = 5'd9,  D_FLP  = 5'd10, D_HCLK = 5'd11,
+                 D_SCC  = 5'd12, D_EVC  = 5'd13, D_DAC  = 5'd14, D_DSP  = 5'd15,
+                 D_PRN  = 5'd16;
 
-function [3:0] dev_decode;
+function [4:0] dev_decode;
 	input [16:2] o;
 	reg [16:0] a;
 	reg [16:0] m1e;   // a & $1EFFF (DMA: bit 12 ignored)
@@ -282,7 +300,7 @@ function [3:0] dev_decode;
 		else if ((a & 17'h1F000) == 17'h0C000)                                    dev_decode = D_SCR1;  // $1F803 (C000, C800)
 		else if ((a & 17'h1F000) == 17'h0D000)                                    dev_decode = D_SCR2;  // $1F003
 		else if ((a & 17'h1F000) == 17'h0E000)                                    dev_decode = D_KMS;   // $1F00F
-		else if ((a & 17'h1F000) == 17'h0F000 && (a & 17'h0000F) <= 17'h4)        dev_decode = D_ZERO;  // printer
+		else if ((a & 17'h1F000) == 17'h0F000 && (a & 17'h0000F) <= 17'h4)        dev_decode = D_PRN;   // printer $1F00F
 		else if ((a & 17'h1E003) == 17'h10000)                                    dev_decode = D_ZERO;  // brightness
 		else if ((a & 17'h1E000) == 17'h12000)                                    dev_decode = D_ZERO;  // GPIO: $02112004 reads 0 (HS 14)
 		else if ((a & 17'h1E1F0) == 17'h14000 || (a & 17'h1E1FC) == 17'h14020)    dev_decode = D_ESP;   // $1E1FF
@@ -292,6 +310,20 @@ function [3:0] dev_decode;
 		else if ((a & 17'h1E003) == 17'h1A000)                                    dev_decode = D_EVC;   // $1E003
 		else if ((a & 17'h1E003) == 17'h1C000)                                    dev_decode = D_DAC;   // $1E003
 		else                                                                      dev_decode = D_NONE;
+	end
+endfunction
+
+function [3:0] dev_lanes;
+	input [16:2] o;
+	reg [16:0] a;
+	begin
+		a = {o, 2'b00};
+		if ((a & 17'h1E003) == 17'h10000 ||
+		    (a & 17'h1E1FC) == 17'h14108 ||
+		    (a & 17'h1E007) == 17'h16004)      dev_lanes = 4'b1000;
+		else if ((a & 17'h1E1FC) == 17'h14020 ||
+		         (a & 17'h1E007) == 17'h16000) dev_lanes = 4'b1100;
+		else                                   dev_lanes = 4'b1111;
 	end
 endfunction
 
@@ -351,10 +383,15 @@ reg         fl_ok;            // fl_addr is flushed and written back
 reg         wb_pend;          // fl_line (held stable by next_ap68040 until next fl_req) is being written to RAM
 reg   [1:0] wb_k;
 
+wire [3:0] ram_bank_en = (ram_cfg == 2'd1) ? 4'b1111 :
+                         (ram_cfg == 2'd3) ? 4'b0001 : 4'b0011;
+wire       cpu_nresetout;
+
 next_ap68040 #(.FPU_REVISION(8'h41)) cpu (
 	.clk(clk),
 	.clk_cpu(clk_cpu),
 	.nreset(nreset),
+	.post_ram_en(ram_bank_en),
 
 	.ipl(~ipl),
 	.berr(cpu_berr),
@@ -385,7 +422,7 @@ next_ap68040 #(.FPU_REVISION(8'h41)) cpu (
 	.fill_line(fill_line),
 	.sb_pending(sb_pending),
 
-	.nresetout(),
+	.nresetout(cpu_nresetout),
 	.cacr_out(),
 	.vbr_out(),
 	.dbg_pc(),
@@ -434,22 +471,26 @@ reg         io_we;
 reg  [16:2] io_addr;          // offset in the device page / TMC window
 reg   [3:0] io_be;
 reg  [31:0] io_wdata;
-reg   [3:0] io_dev;
+reg   [4:0] io_dev;
 reg         io_tmc;           // the access is in the TMC window
 
-wire dev_rst = !nreset;
+reg  cpu_rst_q = 1'b0;
+always @(posedge clk) cpu_rst_q <= !nreset || !cpu_nresetout;
+wire dev_rst = !nreset || cpu_rst_q;
 
 wire        kms_power_key;
 wire        int_snd_ovrun;
 wire        int_dsp;                   // INT_DSP_L4 (tc_dsp)
 wire        so_req, so_ack, so_avail;  // tc_kms <-> tc_tdma sound out channel
 wire [31:0] so_rdata;
+wire        lp_req, lp_ack, lp_avail;  // tc_printer <-> tc_tdma printer channel
+wire [31:0] lp_rdata;
 wire        dd_req, dd_we, dd_ack, dd_avail, dd_blkend;   // tc_dsp <-> tc_tdma DSP channel
 wire  [7:0] dd_wdata, dd_rdata;
 
 // interrupt sources (levels), Previous sysReg.h bit names (includes/sysReg.h:24-55)
 wire        int_power, int_keymouse, int_timer, int_video, int_tmc_nmi, int_kms_nmi;
-wire        int_scc;
+wire        int_scc, int_printer;
 wire        int_scsi, int_scsi_dma, int_snd_out_dma, int_snd_in_dma, int_printer_dma,
             int_dsp_dma, int_en_tx_dma, int_en_rx_dma, int_en_tx, int_en_rx;
 // the floppy (next_floppy, below) and its share of the SCSI DMA channel
@@ -477,7 +518,7 @@ wire [31:0] int_src = {int_tmc_nmi | int_kms_nmi,  // 31 INT_NMI
                        int_dsp,                    // 14 INT_DSP_L4 (tc_dsp: HREQ / TXD)
                        int_video,                  // 13 INT_DISK = TMC video / ADB
                        int_scsi,                   // 12 INT_SCSI (tc_scsi: ENABLE_INT & STAT_INT)
-                       1'b0,                       // 11 INT_PRINTER
+                       int_printer,                // 11 INT_PRINTER (tc_printer: LP_INT)
                        int_en_tx,                  // 10 INT_EN_TX (tc_enet TX status & mask)
                        int_en_rx,                  // 9 INT_EN_RX (tc_enet RX status & mask)
                        int_snd_ovrun,              // 8 INT_SOUND_OVRUN (tc_kms sound out underrun)
@@ -496,7 +537,7 @@ tc_scr #(.CLK_HZ(CLK_HZ)) scr (
 	.stb(io_stb && (io_dev == D_SCR1 || io_dev == D_SCR2) && !io_tmc), .we(io_we),
 	.sel_scr2(io_dev == D_SCR2), .be(io_be), .wdata(io_wdata),
 	.rdata(scr_rdata), .ack(scr_ack),
-	.timestamp(timestamp), .ram_cfg(ram_cfg), .pot_on(pot_on), .boot_cmd(boot_cmd),
+	.timestamp(timestamp), .ram_cfg(ram_cfg), .pot_on(pot_on), .verbose_pot(verbose_pot), .rom_mac(rom_mac), .boot_cmd(boot_cmd),
 	.power_key(kms_power_key), .int_power(int_power),
 	.nv_present(nv_present), .nv_load_start(nv_load_start), .nv_load_done(nv_load_done),
 	.nv_wr(nv_wr), .nv_addr(nv_addr), .nv_wdata(nv_wdata), .nv_rdata(nv_rdata), .nv_dirty(nv_dirty),
@@ -521,14 +562,14 @@ wire [31:0] tim_rdata; wire tim_ack;
 tc_timers #(.CLK_HZ(CLK_HZ)) timers (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && (io_dev == D_EVC || io_dev == D_HCLK) && !io_tmc), .we(io_we),
-	.sel_hc(io_dev == D_HCLK), .a2(io_addr[2]), .be(io_be), .wdata(io_wdata),
+	.sel_hc(io_dev == D_HCLK), .a2(io_addr[2]), .be(io_be[3:2]), .wdata(io_wdata[31:16]),
 	.rdata(tim_rdata), .ack(tim_ack),
 	.int_timer(int_timer)
 );
 
 // TMC
 wire [31:0] tmc_rdata; wire tmc_ack, tmc_berr;
-tc_tmc tmc (
+tc_tmc #(.CLK_HZ(CLK_HZ)) tmc (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && io_tmc), .we(io_we), .addr(io_addr[15:2]), .be(io_be), .wdata(io_wdata),
 	.rdata(tmc_rdata), .ack(tmc_ack), .berr(tmc_berr),
@@ -540,24 +581,25 @@ tc_tmc tmc (
 // Bt463
 wire [31:0] dac_rdata; wire dac_ack;
 tc_bt463 dac (
-	.clk(clk), .reset(dev_rst),
+	.clk(clk), .reset(dev_rst), .vbl_pulse(vbl_pulse),
 	.stb(io_stb && io_dev == D_DAC && !io_tmc), .we(io_we), .be(io_be), .wdata(io_wdata),
 	.rdata(dac_rdata), .ack(dac_ack),
-	.pal_we(pal_we), .pal_n(pal_n), .pal_d(pal_d)
+	.pal_we(pal_we), .pal_n(pal_n), .pal_d(pal_d),
+	.wtt_we(wtt_we), .wtt_n(wtt_n), .wtt_d(wtt_d), .bt_cfg(bt_cfg)
 );
 
 // KMS (keyboard / mouse / sound out; the sound-out DMA channel is tc_tdma's)
 wire [31:0] kms_rdata; wire kms_ack;
-// Saturating 16-bit stereo sum of KMS sound-out and slot-3 Redbook CDDA:
-// sign-extend to 17 bits and clamp signed overflow (^mix[16:15]) to
-// +32767 / -32768 so concurrent full-scale playback never wraps.
-wire signed [15:0] kms_audio_l, kms_audio_r, cd_audio_l, cd_audio_r;
-wire signed [16:0] mix_audio_l = {kms_audio_l[15], kms_audio_l} + {cd_audio_l[15], cd_audio_l};
-wire signed [16:0] mix_audio_r = {kms_audio_r[15], kms_audio_r} + {cd_audio_r[15], cd_audio_r};
+// Saturating 16-bit stereo sum of KMS sound-out, slot-3 Redbook CDDA, and
+// DSP56001 SSI stereo output: sign-extend to 18 bits and clamp signed overflow
+// to +32767 / -32768 so concurrent full-scale playback never wraps.
+wire signed [15:0] kms_audio_l, kms_audio_r, cd_audio_l, cd_audio_r, dsp_audio_l, dsp_audio_r;
+wire signed [17:0] mix_audio_l = {{2{kms_audio_l[15]}}, kms_audio_l} + {{2{cd_audio_l[15]}}, cd_audio_l} + {{2{dsp_audio_l[15]}}, dsp_audio_l};
+wire signed [17:0] mix_audio_r = {{2{kms_audio_r[15]}}, kms_audio_r} + {{2{cd_audio_r[15]}}, cd_audio_r} + {{2{dsp_audio_r[15]}}, dsp_audio_r};
 reg         [15:0] audio_l_r, audio_r_r;
 always @(posedge clk) begin
-	audio_l_r <= (^mix_audio_l[16:15]) ? {mix_audio_l[16], {15{mix_audio_l[15]}}} : mix_audio_l[15:0];
-	audio_r_r <= (^mix_audio_r[16:15]) ? {mix_audio_r[16], {15{mix_audio_r[15]}}} : mix_audio_r[15:0];
+	audio_l_r <= (mix_audio_l[17:15] == 3'b000 || mix_audio_l[17:15] == 3'b111) ? mix_audio_l[15:0] : {mix_audio_l[17], {15{~mix_audio_l[17]}}};
+	audio_r_r <= (mix_audio_r[17:15] == 3'b000 || mix_audio_r[17:15] == 3'b111) ? mix_audio_r[15:0] : {mix_audio_r[17], {15{~mix_audio_r[17]}}};
 end
 assign audio_l = audio_l_r;
 assign audio_r = audio_r_r;
@@ -598,7 +640,7 @@ wire [31:0] ch_wdata, ch_rdata;
 wire        ch_enable, ch_dev2m, ch_room, ch_at_limit, ch_bufreset;
 wire  [3:0] ch_bufofs;
 
-wire        et_req, et_ack, et_err, et_enable, et_room, et_done;   // tc_enet <-> Ethernet TX channel
+wire        et_req, et_ack, et_err, et_enable, et_room, et_eop, et_done;
 wire [31:0] et_rdata;
 wire  [2:0] et_n;
 wire        er_req, er_ack, er_err, er_enable, er_room, er_eof, er_full;   // ... RX channel
@@ -618,13 +660,14 @@ tc_tdma dma (
 	.sc_enable(ch_enable), .sc_dev2m(ch_dev2m), .sc_room(ch_room), .sc_at_limit(ch_at_limit),
 	.sc_bufreset(ch_bufreset), .sc_bufofs(ch_bufofs),
 	.et_req(et_req), .et_ack(et_ack), .et_rdata(et_rdata), .et_n(et_n), .et_err(et_err),
-	.et_enable(et_enable), .et_room(et_room), .et_done(et_done),
+	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
 	.er_nibble(er_nibble),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
 	.si_req(si_req), .si_wdata(si_wdata), .si_eval(si_eval),
 	.si_ack(si_ack), .si_blkend(si_blkend), .si_avail(si_avail),
+	.lp_req(lp_req), .lp_ack(lp_ack), .lp_rdata(lp_rdata), .lp_avail(lp_avail),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
 	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend),
 	.int_scsi_dma(int_scsi_dma), .int_snd_out_dma(int_snd_out_dma),
@@ -636,7 +679,7 @@ tc_tdma dma (
 // rtl/tc_scsi.sv, sharing slot 3 (CD-ROM) with next_cd_audio below.
 wire  [2:0] scsi_sd_unit;
 wire [31:0] scsi_sd_lba, ca_lba;
-wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb;
+wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb, cd_stop_stb;
 wire  [5:0] ca_blk_cnt;
 reg         cd_mounted = 1'b0;
 always @(posedge clk) if (img_mounted[3]) cd_mounted <= (img_size != 64'd0);
@@ -660,7 +703,8 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) esp (
 	.img_mounted(img_mounted), .img_readonly(img_readonly), .img_size(img_size),
 	.sd_unit(scsi_sd_unit), .sd_lba(scsi_sd_lba), .sd_rd(scsi_sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
-	.sd_buff_wr(sd_buff_wr), .sd_busy(scsi_sd_busy), .sd_hold(ca_req | ca_act), .cd_fwd_stb(cd_fwd_stb),
+	.sd_buff_wr(sd_buff_wr), .sd_busy(scsi_sd_busy), .sd_hold(ca_req | ca_act),
+	.cd_fwd_stb(cd_fwd_stb), .cd_stop_stb(cd_stop_stb),
 	.flp_select(flp_select), .flp_req(flp_req), .flp_wr(flp_wr), .flp_len(flp_len),
 	.flp_addr(flp_addr), .flp_bwe(flp_bwe), .flp_bwdata(flp_bwdata), .flp_bq(flp_bq),
 	.flp_done(flp_done)
@@ -668,7 +712,7 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) esp (
 
 next_cd_audio #(.CLK_HZ(CLK_HZ)) cd_audio (
 	.clk(clk), .rst(dev_rst),
-	.mounted(cd_mounted), .fwd_stb(cd_fwd_stb), .stop_stb(1'b0),
+	.mounted(cd_mounted), .fwd_stb(cd_fwd_stb), .stop_stb(cd_stop_stb),
 	.scsi_busy(scsi_sd_busy),
 	.ch_req(ca_req), .ch_act(ca_act),
 	.io_rd(ca_rd), .io_lba(ca_lba), .io_blk_cnt(ca_blk_cnt), .io_ack(sd_ack),
@@ -702,13 +746,14 @@ next_enet_bridge #(.CLK_HZ(CLK_HZ)) enet_bridge (
 	.m_req(br_m_req), .m_we(br_m_we), .m_addr(br_m_addr), .m_wdata(br_m_wdata),
 	.m_rdata(enet_m_rdata), .m_ack(br_m_ack)
 );
+wire        enet_berr;
 tc_enet enet (
 	.clk(clk), .reset(dev_rst),
 	.stb(io_stb && io_dev == D_ENET && !io_tmc), .we(io_we),
 	.addr(io_addr[3:2]), .be(io_be), .wdata(io_wdata),
-	.rdata(enet_rdata), .ack(enet_ack),
+	.rdata(enet_rdata), .ack(enet_ack), .berr(enet_berr),
 	.et_req(et_req), .et_ack(et_ack), .et_rdata(et_rdata), .et_n(et_n), .et_err(et_err),
-	.et_enable(et_enable), .et_room(et_room), .et_done(et_done),
+	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
 	.er_nibble(er_nibble),
@@ -736,6 +781,10 @@ assign int_dsp = 1'b0;
 assign dd_req = 1'b0;  assign dd_we = 1'b0;  assign dd_wdata = 8'd0;
 assign ds_m_req = 1'b0;  assign ds_m_we = 1'b0;
 assign ds_m_addr = 29'd0;  assign ds_m_wdata = 64'd0;
+assign dsp_audio_l = 16'sd0;  assign dsp_audio_r = 16'sd0;
+/* verilator lint_off UNUSEDSIGNAL */
+wire signed [15:0] unused_audio_in_wb = audio_in_wb;
+/* verilator lint_on UNUSEDSIGNAL */
 `elsif NEXT_DSP_ARM
 tc_dsp #(.CLK_HZ(CLK_HZ)) dsp (
 	.clk(clk), .reset(dev_rst),
@@ -748,6 +797,10 @@ tc_dsp #(.CLK_HZ(CLK_HZ)) dsp (
 	.m_req(ds_m_req), .m_we(ds_m_we), .m_addr(ds_m_addr), .m_wdata(ds_m_wdata),
 	.m_rdata(enet_m_rdata), .m_ack(ds_m_ack)
 );
+assign dsp_audio_l = 16'sd0;  assign dsp_audio_r = 16'sd0;
+/* verilator lint_off UNUSEDSIGNAL */
+wire signed [15:0] unused_audio_in_wb = audio_in_wb;
+/* verilator lint_on UNUSEDSIGNAL */
 `else
 tc_dsp56k #(.CLK_HZ(CLK_HZ)) dsp (
 	.clk(clk), .reset(dev_rst),
@@ -756,7 +809,8 @@ tc_dsp56k #(.CLK_HZ(CLK_HZ)) dsp (
 	.rdata(dsp_rdata), .ack(dsp_ack),
 	.scr2(scr2), .dsp_ram96(dsp_ram96), .int_dsp(int_dsp),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
-	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend)
+	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend),
+	.audio_in(audio_in_wb), .ssi_audio_l(dsp_audio_l), .ssi_audio_r(dsp_audio_r)
 );
 assign ds_m_req = 1'b0;  assign ds_m_we = 1'b0;
 assign ds_m_addr = 29'd0;  assign ds_m_wdata = 64'd0;
@@ -792,7 +846,11 @@ tc_scc #(.CLK_HZ(CLK_HZ)) scc (
 	.stb(io_stb && io_dev == D_SCC && !io_tmc), .we(io_we),
 	.a2(io_addr[2]), .be(io_be), .wdata(io_wdata),
 	.rdata(scc_rdata), .ack(scc_ack),
-	.irq(int_scc), .txd_a(scc_txd_a), .rxd_a(scc_rxd_a), .txd_b(scc_txd_b), .rxd_b(scc_rxd_b));
+	.irq(int_scc),
+	.txd_a(scc_txd_a), .rxd_a(scc_rxd_a),
+	.cts_a_n(scc_cts_a_n), .dcd_a_n(scc_dcd_a_n), .rts_a_n(scc_rts_a_n), .dtr_a_n(scc_dtr_a_n),
+	.txd_b(scc_txd_b), .rxd_b(scc_rxd_b),
+	.cts_b_n(scc_cts_b_n), .dcd_b_n(scc_dcd_b_n), .rts_b_n(scc_rts_b_n), .dtr_b_n(scc_dtr_b_n));
 
 // Floppy: the Intel 82077 + the NeXT external control register at
 // $02014100..$02014108 (HS 10; Previous floppy.c, ioMemTabTurbo.c:197-208):
@@ -873,17 +931,30 @@ always @(posedge clk) begin
 	if (dev_rst) fc_rem <= 4'b0000;
 end
 
+wire [31:0] prn_rdata;  wire prn_ack;
+tc_printer prn (
+	.clk(clk), .reset(dev_rst),
+	.stb(io_stb && io_dev == D_PRN && !io_tmc), .we(io_we),
+	.addr2(io_addr[2]), .be(io_be), .wdata(io_wdata),
+	.rdata(prn_rdata), .ack(prn_ack),
+	.printer_en(printer_en), .paper_a4(printer_a4),
+	.int_printer(int_printer),
+	.lp_req(lp_req), .lp_ack(lp_ack), .lp_rdata(lp_rdata), .lp_avail(lp_avail)
+);
+
 // Only one addressed I/O device pulses *_ack per io_stb transaction (zero_ack
 // drives 0), so a flat AND-OR tree replaces a 12-level priority mux cascade.
 wire        io_ack   = tmc_ack | scr_ack | intc_ack | tim_ack | dac_ack | kms_ack |
-                       dma_ack | enet_ack | esp_ack | scc_ack | flp_ack | dsp_ack | zero_ack;
+                       dma_ack | enet_ack | esp_ack | scc_ack | flp_ack | dsp_ack |
+                       prn_ack | zero_ack;
 wire [31:0] io_rdata = ({32{tmc_ack}}  & tmc_rdata)  | ({32{scr_ack}}  & scr_rdata)  |
                        ({32{intc_ack}} & intc_rdata) | ({32{tim_ack}}  & tim_rdata)  |
                        ({32{dac_ack}}  & dac_rdata)  | ({32{kms_ack}}  & kms_rdata)  |
                        ({32{dma_ack}}  & dma_rdata)  | ({32{enet_ack}} & enet_rdata) |
                        ({32{esp_ack}}  & esp_rdata)  | ({32{scc_ack}}  & scc_rdata)  |
-                       ({32{flp_ack}}  & flp_rdata)  | ({32{dsp_ack}}  & dsp_rdata);
-wire        io_berr  = tmc_ack && tmc_berr;
+                       ({32{flp_ack}}  & flp_rdata)  | ({32{dsp_ack}}  & dsp_rdata)  |
+                       ({32{prn_ack}}  & prn_rdata);
+wire        io_berr  = (tmc_ack && tmc_berr) || (enet_ack && enet_berr);
 
 //----------------------------------------------------------------------------
 // Beat service: arbitrate CPU vs table walker, decode, dispatch
@@ -1246,7 +1317,7 @@ always @(posedge clk) begin
 						svc        <= S_MEM;
 					end
 					3'd3: begin
-						if (dev_decode(a[16:2]) == D_NONE) svc <= S_BERR;
+						if (dev_decode(a[16:2]) == D_NONE || (be & dev_lanes(a[16:2])) == 4'd0) svc <= S_BERR;
 						else begin
 							io_stb   <= 1;
 							io_we    <= wr;

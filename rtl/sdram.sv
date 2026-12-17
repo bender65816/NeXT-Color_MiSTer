@@ -31,6 +31,7 @@ module sdram
 (
 	input             init,        // reset to initialize RAM
 	input             clk,         // clock ~100MHz
+	input             clk_sdram,   // phase-shifted SDRAM_CLK source (+2.98 ns)
 
 	inout      [15:0] SDRAM_DQ,    // 16 bit bidirectional data bus
 	output reg [12:0] SDRAM_A,     // 13 bit multiplexed address bus
@@ -551,9 +552,9 @@ altddio_out
 )
 sdramclk_ddr
 (
-	.datain_h(1'b0),
-	.datain_l(1'b1),
-	.outclock(clk),
+	.datain_h(1'b1),
+	.datain_l(1'b0),
+	.outclock(clk_sdram),
 	.dataout(SDRAM_CLK),
 	.aclr(1'b0),
 	.aset(1'b0),

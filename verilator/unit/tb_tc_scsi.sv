@@ -134,7 +134,9 @@ logic [13:0] sd_buff_addr = 0;
 logic  [7:0] sd_buff_dout = 0;
 wire   [7:0] sd_buff_din;
 logic        sd_buff_wr = 0;
-wire         sd_busy, cd_fwd_stb;
+wire         sd_busy, cd_fwd_stb, cd_stop_stb;
+int          cd_stops = 0;
+always @(posedge clk) if (!reset && cd_stop_stb) cd_stops++;
 
 logic        flp_select = 0, flp_req = 0, flp_wr = 0;
 logic [10:0] flp_len = 0;
@@ -160,7 +162,8 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) scsi (
 	.img_mounted(img_mounted), .img_readonly(1'b0), .img_size(img_size),
 	.sd_unit(sd_unit), .sd_lba(sd_lba), .sd_rd(sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
-	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0), .cd_fwd_stb(cd_fwd_stb),
+	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0),
+	.cd_fwd_stb(cd_fwd_stb), .cd_stop_stb(cd_stop_stb),
 	.flp_select(flp_select), .flp_req(flp_req), .flp_wr(flp_wr), .flp_len(flp_len),
 	.flp_addr(flp_addr), .flp_bwe(flp_bwe), .flp_bwdata(flp_bwdata), .flp_bq(flp_bq),
 	.flp_done(flp_done)
@@ -176,12 +179,13 @@ tc_tdma dma (
 	.sc_ack(ch_ack), .sc_rdata(ch_rdata), .sc_err(ch_err),
 	.sc_enable(ch_enable), .sc_dev2m(ch_dev2m), .sc_room(ch_room), .sc_at_limit(ch_at_limit),
 	.sc_bufreset(ch_bufreset), .sc_bufofs(ch_bufofs),
-	.et_req(1'b0), .et_ack(), .et_rdata(), .et_n(), .et_err(), .et_enable(), .et_room(),
+	.et_req(1'b0), .et_ack(), .et_rdata(), .et_n(), .et_err(), .et_enable(), .et_room(), .et_eop(),
 	.et_done(1'b0),
 	.er_req(1'b0), .er_wdata(32'd0), .er_n(3'd0), .er_ack(), .er_err(), .er_enable(),
 	.er_room(), .er_eof(1'b0), .er_full(1'b0), .er_nibble(),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
 	.si_req(1'b0), .si_wdata(32'd0), .si_eval(1'b0), .si_ack(), .si_blkend(), .si_avail(),
+	.lp_req(1'b0), .lp_ack(), .lp_rdata(), .lp_avail(),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(dd_ack),
 	.dd_rdata(dd_rdata), .dd_avail(dd_avail), .dd_blkend(dd_blkend),
 	.int_scsi_dma(int_scsi_dma), .int_snd_out_dma(int_snd_out_dma),
@@ -1737,6 +1741,7 @@ initial begin
 		esp_w(6'h20, 8'h00);
 		tdma_w(T_CSR, 32'h0010_0000);
 		win_any = 1'b0;
+		check(cd_stops > 0, $sformatf("ESP reset / BUSRESET pulsed cd_stop_stb (%0d times)", cd_stops));
 	end
 
 	//------------------------------------------------------------

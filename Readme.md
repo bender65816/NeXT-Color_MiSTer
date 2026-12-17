@@ -2,57 +2,76 @@
 
 ## General description
 
-A NeXTstation Turbo Color core for MiSTer: a 52 MHz 68040, the Turbo chipset,
+A NeXTstation Turbo Color core for MiSTer: a 56 MHz 68040, the Turbo chipset,
 12-bit colour at 1120x832, NeXT ROM Rev 3.3 v74. It boots NeXTSTEP 3.3 to the
 colour desktop. Work in progress.
 
 Changes since 20261010:
-* the CPU at 52 MHz (the pipelined AP68040 on a 26 MHz machine bus) with
-  instruction and copyback data caches;
-* the DSP56001 in the FPGA (the Falcon_MiSTer DSP core), for Sound Kit and
-  Music Kit, with switchable 24 KB (8K words) or 96 KB (32K words) external
-  SRAM;
+* the CPU at 56 MHz (the pipelined AP68040 on a 28 MHz machine bus with 84 MHz
+  +90-degree phase-shifted SDRAM) with instruction and copyback data caches,
+  plus 68040 `RESET` instruction peripheral warm-reset, live Hardclock readback,
+  and sub-longword device bus-error accuracy;
+* the DSP56001 in the FPGA (the Falcon_MiSTer DSP core, 14 MIPS at 28 MHz), for
+  Sound Kit and Music Kit, with switchable 24 KB (8K words) or 96 KB (32K words)
+  external SRAM and full 44.1 kHz SSI serial digital audio (`X:$FFEC..$FFEF`,
+  8/12/16/24-bit word lengths, `P:$000C..$0012` normal and `ROE`/`TUE` exception
+  vectors, wideband ADC input, and 3-way saturating stereo mixing);
+* an online virtual NeXT 400/300 DPI Laser Printer (`rtl/tc_printer.sv` at
+  `$0200F000` + TDMA channel 3 `C_PRINTER`), implementing `"COPY. NeXT 1987"`
+  identification, the Canon serial status protocol (with OSD `Letter`, `A4`, or
+  `Off` cassette selection), and raster DMA page pacing for end-to-end NeXTSTEP
+  `np0` / `npd` / `lpr` Display PostScript printing;
 * 8,012 Hz mono G.711 mu-law sound input through the DE10-Nano's LTC2308 ADC
-  and TDMA channel 2, plus 44.1 kHz Redbook CD-ROM audio streaming mixed with
-  KMS sound output;
-* a Z8530 SCC with both serial ports (the Apple-Lisa_MiSTer chip): a
-  serial login console on the MiSTer UART, and NeXTSTEP MIDI out to an
-  MT32-pi;
-* faster memory and video: the bcopy CPU/memory path, SDRAM bank interleave
-  and paired 32-bit writes, RAM misses started in the same clock, 64-bit DDR3
-  VRAM write coalescing, and full 528-entry Bt463 RAMDAC storage;
-* shared floppy/SCSI DMA and 53C90 ESP fixes enabling full `bfd` floppy boot,
-  `fdform` floppy formatting, and `disk -F -i` / `BuildDisk.app` SCSI hard-disk
-  formatting and NeXTSTEP 3.3 installation;
-* a 16-entry KMS keyboard FIFO, AT&T 7213 IEEE 802.3 multicast filtering and
-  RX deferral, persistent 64-byte MCCS1850 NVRAM on SD slot 6, an `ascal`
-  pipeline fix for HDMI timing (`docs/ascal-timing-fix.md`), and Cyclone V
-  area optimizations reducing logic utilization to 95%;
+  and TDMA channel 2, 44.1 kHz Redbook CD-ROM audio streaming, KMS `$C7`
+  `ASNDOUT`, and a phase-accumulated 44.1 -> 48 kHz stereo linear interpolator;
+* a Z8530 SCC with both serial ports (the Apple-Lisa_MiSTer chip, with 10 MHz
+  clock mux mode, `RR1[6]` framing errors, BRG zero-count & special RX
+  interrupts, and `UART_RTS/CTS/DTR/DSR` modem handshaking): a serial login
+  console on the MiSTer UART, and NeXTSTEP MIDI out to an MT32-pi;
+* faster memory and authentic Brooktree Bt463 video: the bcopy CPU/memory path,
+  SDRAM bank interleave and paired 32-bit writes, RAM misses started in the same
+  clock, 64-bit DDR3 VRAM write coalescing, and the full 2-stage 100 MHz Bt463
+  RAMDAC scan-out pipeline (multi-lane bus serializer, dual-clock 528x24 palette
+  RAMs, 16x24 Window Type Table, read/blink masks, overlays, and cursor colors);
+* shared floppy/SCSI DMA, 53C90 ESP (`READ(12)`/`WRITE(12)`, bus-reset CDDA
+  stop), and 82077AA (`MT=1` multi-track rollover and runtime `fdform` geometry
+  switching) enabling `bfd` floppy boot, `fdform` formatting, and `disk -F -i` /
+  `BuildDisk.app` SCSI hard-disk formatting and NeXTSTEP 3.3 installation;
+* a unified 16-entry M10K KMS keyboard+mouse event FIFO, AT&T 7213 `!EN_EOP`
+  multi-descriptor TX scatter-gather, hardware IEEE 802.3 FCS CRC-32, multicast
+  filtering and RX deferral, persistent 64-byte MCCS1850 NVRAM on SD slot 6
+  (ROM-MAC seeded default + automatic blank `.nvr` initialization save), OSD
+  `Boot display` (`Graphical` / `Verbose`), and an `ascal` pipeline fix for HDMI
+  timing (`docs/ascal-timing-fix.md`);
 * the standard OSD layout (settings applied at reset), Power key and NMI
   buttons, Swap Alt/Win keys, a Network interface setting, and memory no
   larger than the SDRAM module.
 
-The current build meets timing on every clock, including HDMI (+0.211 ns HDMI
-setup, +1.605 ns `clk_cpu` setup, +0.229 ns worst hold, 39,951 of 41,910 ALMs,
-95%). On hardware it installs and boots NeXTSTEP 3.3. The DSP boots both
-NS 3.3 monitors, `playscore` plays Music Kit scores live, and DSP memory reads
-and writes pass `dsptest` in both 24 KB and 96 KB SRAM configurations.
+The current build meets timing across all four temperature/voltage corners on
+every clock, including HDMI (+0.238 ns HDMI setup, +0.313 ns `clk_cpu` setup at
+56 MHz, +1.474 ns `clk_vid` setup at 100 MHz, +0.037 ns worst hold, 0.000 TNS,
+41,403 of 41,910 ALMs [98.8%], 469 of 553 M10Ks [84.8%]). On hardware it
+installs and boots NeXTSTEP 3.3, prints Display PostScript jobs through `np0`,
+streams 44.1 kHz DSP56001 SSI audio, boots both NS 3.3 DSP monitors, plays Music
+Kit scores live with `playscore`, and passes `dsptest` in both 24 KB and 96 KB
+SRAM configurations.
 
 | Part | State |
 |---|---|
-| CPU | 68040 at 52 MHz on a 26 MHz machine bus (the pipelined AP68040), FPU, MMU. BenchPress Dhrystone 255 (25 MHz NeXTstation Color = 100) |
-| Memory | 16, 32 (default), 64 or 128 MB in SDRAM, no more than the SDRAM module |
-| Video | 1120x832 at 68.4 Hz, 12-bit colour (full 528-entry Bt463 RAMDAC + cursor/window regs, 64-bit QWORD VRAM write coalescing, TMC timing) |
-| Keyboard and mouse | PS/2 keyboard (16-entry MLAB event FIFO preventing key drops/overrun) and mouse as the NeXT keyboard (KMS) |
-| SCSI | Two hard disks (with `FORMAT UNIT` / `MODE SELECT` disk formatting & `.vhd` support) and a CD-ROM drive with 44.1 kHz Redbook CDDA streaming |
-| Floppy | 2.88 MB drive (720K, 1.44M and 2.88M images; `bfd` boot & `fdform` formatting) |
-| Ethernet | AT&T 7213 on the MiSTer's LAN (unicast, broadcast, IEEE 802.3 multicast, RX backpressure deferral) |
-| Sound out | 16-bit stereo, 44.1 and 22.05 kHz, mixed with Redbook CD-ROM audio |
-| Sound in | 8,012 Hz mono G.711 mu-law CODEC via DE10-Nano LTC2308 ADC + 321-tap FIR filter, TDMA channel 2, and KMS `$C7` digital loopback |
-| DSP56001 | In the FPGA, 13 MIPS, switchable 24 KB (8K words) or 96 KB (32K words) external SRAM; Sound Kit and Music Kit work |
-| Serial ports | Z8530 SCC, ports A and B (see "Serial and MIDI"): a 9600 baud login console on the MiSTer UART, MIDI to an MT32-pi |
-| NVRAM / RTC | Motorola MCCS1850 with persistent 64-byte NVRAM image mount & 1 s debounced auto-save on SD slot 6 |
-| DSP serial port, printer, ADB | Not present |
+| CPU | 68040 at 56 MHz on a 28 MHz machine bus (the pipelined AP68040), FPU, MMU, hardware `RESET` output |
+| Memory | 16, 32 (default), 64 or 128 MB in 84 MHz +90-deg phase-shifted SDRAM, no more than the SDRAM module |
+| Video | 1120x832 at 68.4 Hz, full Bt463 RAMDAC scan-out pipeline (dual-clock 528x24 palette, 16x24 Window Type Table, read/blink masks, overlays, cursor, 64-bit QWORD VRAM write coalescing, TMC timing) |
+| Keyboard and mouse | PS/2 keyboard and mouse via unified 16-entry M10K KMS event FIFO + M10K keymap |
+| SCSI | Two hard disks (`FORMAT UNIT` / `MODE SELECT` / `READ(12)` / `WRITE(12)` & `.vhd` support) and a CD-ROM drive with 44.1 kHz Redbook CDDA streaming |
+| Floppy | 2.88 MB 82077AA drive (720K, 1.44M and 2.88M images; `MT=1` multi-track, `bfd` boot & runtime `fdform` formatting) |
+| Ethernet | AT&T 7213 on the MiSTer's LAN (`!EN_EOP` scatter-gather TX, IEEE 802.3 FCS CRC-32, unicast, broadcast, multicast, RX backpressure deferral) |
+| Sound out | 16-bit stereo, 44.1 and 22.05 kHz + `$C7` `ASNDOUT`, 3-way saturating mix (KMS + Redbook CDDA + DSP56001 SSI) with 44.1 -> 48 kHz linear interpolation |
+| Sound in | 8,012 Hz mono G.711 mu-law CODEC + 44.1 kHz wideband DSP SSI tap via DE10-Nano LTC2308 ADC, TDMA channel 2, and KMS `$C7` digital loopback |
+| DSP56001 | In the FPGA, 14 MIPS, switchable 24 KB (8K words) or 96 KB (32K words) external SRAM, full 44.1 kHz SSI serial audio (`X:$FFEC..$FFEF`, `P:$000C..$0012`); Sound Kit and Music Kit work |
+| Laser printer | Online virtual NeXT 400/300 DPI Laser Printer (`$0200F000` + `C_PRINTER` TDMA, OSD `Letter` / `A4` / `Off`; NeXTSTEP `np0` / `lpr` Display PostScript printing) |
+| Serial ports | Z8530 SCC, ports A and B (3.6864 / 10 / 4 MHz clock mux, framing error, BRG zero-count, `UART_RTS/CTS/DTR/DSR`): 9600+ baud console on MiSTer UART, MIDI to an MT32-pi |
+| NVRAM / RTC | Motorola MCCS1850 with persistent 64-byte NVRAM on SD slot 6 (ROM-MAC default, auto-init save on blank `.nvr`, 1 s debounced auto-save) |
+| ADB, second display | ADB controller registers modelled (no attached ADB devices; NeXT KMS keyboard/mouse used); single display |
 
 * Design decisions: `docs/DECISIONS.md`. Hand-off state: the newest
   `RESUME-*.md`. ROM analysis (the RTL spec):
@@ -127,7 +146,7 @@ The menu follows the MiSTer OSD standard
 | Video > | P2: **Aspect ratio** and **Scale**, how the scaler fits the picture (see Display) |
 | Input > | P3: **Swap Alt/Win keys** (see Keyboard and mouse) and **Audio input** (Silence (default) or ADC via LTC2308) |
 | Serial & MIDI > | P4: **Serial port on UART** (A (default) or B: the SCC port wired to the MiSTer UART) and the MT32-pi settings (see Serial and MIDI) |
-| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command), **Self test** (On / Off), **DSP memory** (24KB (default) or 96KB), and **NVRAM** (mount a 64-byte `.nvr`/`.bin`/`.ram` image on slot 6, plus manual **Save NVRAM** / **Load NVRAM**) |
+| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command), **Boot display** (Graphical (default) or Verbose ROM POST), **Self test** (On / Off), **DSP memory** (24KB (default) or 96KB), **Laser Printer** (Letter (default), A4 or Off), and **NVRAM** (mount a 64-byte `.nvr`/`.bin`/`.ram` image on slot 6, plus manual **Save NVRAM** / **Load NVRAM**) |
 | Changes pending | Shown while a changed setting is waiting for Apply and reset |
 | Apply and reset | Reset the machine with the current settings and close the OSD; the disk mounts stay |
 
@@ -307,27 +326,31 @@ be lost.
 ## Sound and DSP
 
 * **Sound out** plays through the MiSTer's HDMI / analog audio (16-bit
-  stereo, 44.1 kHz; 22.05 kHz sounds are doubled as on the real machine;
-  Redbook CD-ROM audio mixes in stereo; the keyboard's volume keys work).
+  stereo, 44.1 kHz, linearly interpolated to 48 kHz I2S; 22.05 kHz sounds are
+  doubled as on the real machine; KMS `$C7` `ASNDOUT`, Redbook CD-ROM audio,
+  and DSP56001 44.1 kHz SSI audio mix in a 3-way saturating stereo adder; the
+  keyboard's volume keys work).
 * **Sound in** (`rtl/next_audio_adc.sv`, `rtl/tc_kms.sv`, `rtl/tc_tdma.sv`)
   records 8,012 Hz mono G.711 mu-law audio over TDMA channel 2 (for example
-  with `sndrecord`). **Input > Audio input** selects **Silence** (the default,
-  feeding mu-law silence `$FF` when no ADC board is attached) or **ADC**
-  (sampling channel 0 of the DE10-Nano's LTC2308 ADC through a 321-tap FIR
-  decimator); KMS `$C7` digital loopback is also supported. The DSP's own
-  serial ports (SSI) have no external connector here.
+  with `sndrecord`) and feeds a 44.1 kHz wideband tap into the DSP56001 SSI RX
+  port. **Input > Audio input** selects **Silence** (the default, feeding
+  silence when no ADC board is attached) or **ADC** (sampling channel 0 of the
+  DE10-Nano's LTC2308 ADC through a 321-tap FIR decimator); KMS `$C7` digital
+  loopback is also supported.
 * **The DSP56001 runs in the FPGA** (`rtl/tc_dsp56k.sv`, `rtl/dsp56k`): the
   Falcon_MiSTer DSP56001 core (apolkosnik/Falcon_MiSTer `rtl/falcon/dsp`,
   checked against Hatari instruction by instruction) with the NeXT's host
   port, DSP DMA (packed and unpacked), SCR2 reset / start mode / memory
-  enable, IRQB at a DMA block end and the TXD interrupt.  It runs at the
-  machine clock, one instruction cycle per two clocks: 13 MIPS at
-  26 MHz, a little above a real 25 MHz 56001's 12.5 MIPS.  External RAM is
-  selectable in **Advanced > DSP memory** between the standard 8K words
-  (24 KB, default) and the 32K-word (96 KB) expansion.  On hardware
-  NeXTSTEP boots it, sndplay plays mu-law and ATC-compressed sounds through
-  it, and playscore plays Music Kit scores (CoventryCarol, FugueCMajor,
-  WTC1, Pachelbel, Vivaldi).
+  enable, IRQB at a DMA block end, the TXD interrupt, and the full Motorola
+  SSI synchronous serial audio port (`X:$FFEC..$FFEF`, 8/12/16/24-bit word
+  lengths, internal and external 44.1 kHz stereo framing, and normal +
+  `ROE`/`TUE` exception vectors `P:$000C..$0012`). It runs at the machine
+  clock, one instruction cycle per two clocks: 14 MIPS at 28 MHz. External RAM
+  is selectable in **Advanced > DSP memory** between the standard 8K words
+  (24 KB, default) and the 32K-word (96 KB) expansion. On hardware NeXTSTEP
+  boots it, sndplay plays mu-law and ATC-compressed sounds through it, SSI
+  programs synthesize 44.1 kHz stereo digital audio directly, and playscore
+  plays Music Kit scores (CoventryCarol, FugueCMajor, WTC1, Pachelbel, Vivaldi).
 * The DSP on the ARM (Previous's interpreter in Main, `next-color`, behind
   `rtl/tc_dsp.sv`) is still in the source: `NEXT_DSP_ARM` in
   `NeXT-Color.qsf` selects it.  `NEXT_NO_DSP` leaves the DSP out.
@@ -355,7 +378,8 @@ and 31250 for MIDI).
 * MidiLink (FluidSynth or MUNT on the MiSTer's ARM) gives no sound with
   this core: it plays through Linux audio, which the core leaves out
   (`MISTER_DISABLE_ALSA`).
-* No SCC DMA; the handshake lines (CTS, DCD) always read asserted.
+* No SCC DMA; the active MiSTer UART channel connects `UART_RTS`, `UART_CTS`,
+  `UART_DTR`, and `UART_DSR` (the inactive port holds `CTS`/`DCD` asserted).
 
 ## Troubleshooting
 
@@ -373,11 +397,13 @@ and 31250 for MIDI).
 
 ## Known limitations
 
-* No DSP serial port (SSI), no printer (its registers only), no ADB devices,
-  no second display.
-* The FPGA uses 95% of its logic (39,951 of 41,910 ALMs in the current build),
-  so fitter results can still vary between seeds: a build is released only when
-  it meets timing across every clock domain.
+* No attached ADB peripherals (the TMC ADB controller registers are modelled;
+  input uses the native NeXT KMS keyboard and mouse), no SCC DMA, no second
+  display.
+* The FPGA uses 98.8% of its logic (41,403 of 41,910 ALMs and 469 of 553 M10Ks
+  in the current 56 / 28 / 84 MHz build), so fitter results can vary between
+  seeds: a build is released only when it meets timing across all four corners
+  on every clock domain.
 
 ## Credits
 

@@ -31,7 +31,8 @@ reg         rxd_a = 1;
 reg         uart_b = 0;      // NeXT-Color.sv status[9]: port B on the UART
 
 // the MiSTer UART as NeXT-Color.sv routes it (status[9] = uart_b)
-wire ch_txd_a, ch_txd_b;
+wire ch_txd_a, ch_txd_b, rts_a_n, dtr_a_n, rts_b_n, dtr_b_n;
+reg  cts_a_n = 0, dcd_a_n = 0, cts_b_n = 0, dcd_b_n = 0;
 assign txd_a = uart_b ? ch_txd_b : ch_txd_a;
 
 tc_scc #(.CLK_HZ(CLK_HZ)) dut (
@@ -40,7 +41,9 @@ tc_scc #(.CLK_HZ(CLK_HZ)) dut (
 	.rdata(rdata), .ack(ack),
 	.irq(irq),
 	.txd_a(ch_txd_a), .rxd_a(uart_b ? 1'b1 : rxd_a),
-	.txd_b(ch_txd_b), .rxd_b(uart_b ? rxd_a : 1'b1));
+	.cts_a_n(cts_a_n), .dcd_a_n(dcd_a_n), .rts_a_n(rts_a_n), .dtr_a_n(dtr_a_n),
+	.txd_b(ch_txd_b), .rxd_b(uart_b ? rxd_a : 1'b1),
+	.cts_b_n(cts_b_n), .dcd_b_n(dcd_b_n), .rts_b_n(rts_b_n), .dtr_b_n(dtr_b_n));
 
 integer errors = 0;
 
@@ -279,6 +282,78 @@ initial begin
 		expect_tx(8'h6c, 9600.0);
 		wr(3'd3, 8'h6c);
 	join
+
+	begin : scc_accuracy_tests
+		real bit_ns;
+		integer k;
+		reg [7:0] r0, r1, r2;
+
+		wr(3'd4, 8'h05);
+		wr(3'd1, 8'h09); wr(3'd1, 8'hc0); delay_us(10);
+		wr(3'd1, 8'h0b); wr(3'd1, 8'h50);
+		wr(3'd1, 8'h04); wr(3'd1, 8'h44);
+		wr(3'd1, 8'h0c); wr(3'd1, 8'h08);
+		wr(3'd1, 8'h0d); wr(3'd1, 8'h00);
+		wr(3'd1, 8'h0e); wr(3'd1, 8'h01);
+		wr(3'd1, 8'h03); wr(3'd1, 8'hc1);
+		wr(3'd1, 8'h05); wr(3'd1, 8'hea);
+		if (rts_a_n !== 1'b0 || dtr_a_n !== 1'b0) begin
+			$display("FAIL RTS/DTR: rts_a_n=%b dtr_a_n=%b", rts_a_n, dtr_a_n);
+			errors++;
+		end
+		fork
+			expect_tx(8'ha5, 31250.0);
+			wr(3'd3, 8'ha5);
+		join
+
+		wr(3'd1, 8'h02); wr(3'd1, 8'h40);
+		wr(3'd1, 8'h01); wr(3'd1, 8'h18);
+		wr(3'd1, 8'h09); wr(3'd1, 8'h0a);
+		bit_ns = 1.0e9 / 31250.0;
+		rxd_a = 0; #(bit_ns);
+		for (k = 0; k < 8; k = k + 1) begin rxd_a = 1'b1; #(bit_ns); end
+		rxd_a = 0; #(bit_ns);
+		rxd_a = 1; #(bit_ns * 2);
+		delay_us(20);
+		if (!irq) begin $display("FAIL SPEC_RX: framing error did not raise IRQ in WR1=$18 mode"); errors++; end
+		wr(3'd1, 8'h01); rd(3'd1, r1);
+		if (!r1[6] || r1[3:1] !== 3'b011) begin
+			$display("FAIL RR1: got %02x, expected framing_err[6]=1 and residue[3:1]=011", r1);
+			errors++;
+		end
+		wr(3'd0, 8'h02); rd(3'd0, r2);
+		if (r2[3:1] !== 3'b111) begin
+			$display("FAIL RR2_B: vector %02x bits[3:1]=%b, expected 111 (Ch A Special Rx)", r2, r2[3:1]);
+			errors++;
+		end
+		rd(3'd3, q);
+		wr(3'd1, 8'h30);
+		delay_us(5);
+		wr(3'd1, 8'h01); rd(3'd1, r1);
+		if (r1[6] || irq) begin
+			$display("FAIL WR0 Error Reset: r1=%02x irq=%b", r1, irq);
+			errors++;
+		end
+
+		wr(3'd1, 8'h0f); wr(3'd1, 8'h02);
+		wr(3'd1, 8'h01); wr(3'd1, 8'h01);
+		delay_us(20);
+		wr(3'd1, 8'h00); rd(3'd1, r0);
+		if (!r0[1] || !irq) begin
+			$display("FAIL BRG Zero-Count: r0=%02x irq=%b", r0, irq);
+			errors++;
+		end
+		wr(3'd1, 8'h0f); wr(3'd1, 8'h00);
+		wr(3'd1, 8'h10);
+		delay_us(5);
+		if (irq) begin $display("FAIL Ext Reset: IRQ still active"); errors++; end
+
+		cts_a_n = 1'b1;
+		delay_us(5);
+		wr(3'd1, 8'h00); rd(3'd1, r0);
+		if (r0[5]) begin $display("FAIL CTS: RR0[5] high with cts_a_n=1"); errors++; end
+		cts_a_n = 1'b0;
+	end
 
 	if (errors == 0) $display("PASS tb_tc_scc");
 	else $display("FAIL tb_tc_scc: %0d error(s)", errors);
