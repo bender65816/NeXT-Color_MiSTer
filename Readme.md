@@ -50,10 +50,12 @@ Changes since 20261010:
 
 The current stock-`sys/` build meets timing across all four temperature/voltage
 corners on every clock, including HDMI (56 MHz CPU / 28 MHz System / 84 MHz
-+90-deg SDRAM, 0.000 TNS). On hardware it installs and boots NeXTSTEP 3.3,
-prints Display PostScript jobs through `np0`, streams 44.1 kHz DSP56001 SSI
-audio, boots both NS 3.3 DSP monitors, plays Music Kit scores live with
-`playscore`, and passes `dsptest` in both 24 KB and 96 KB SRAM configurations.
++90-deg SDRAM, +0.106 ns HDMI setup, +0.086 ns `clk_cpu` setup, +0.059 ns worst
+hold, 0.000 TNS; 41,343 of 41,910 ALMs, 98.6%, 473 of 553 M10Ks; Quartus 17.0.2,
+SEED 1). On hardware it installs and boots NeXTSTEP 3.3, prints Display
+PostScript jobs through `np0`, streams 44.1 kHz DSP56001 SSI audio, boots both
+NS 3.3 DSP monitors, plays Music Kit scores live with `playscore`, and passes
+`dsptest` in both 24 KB and 96 KB SRAM configurations.
 
 | Part | State |
 |---|---|
@@ -416,7 +418,7 @@ and 31250 for MIDI).
 * No attached ADB peripherals (the TMC ADB controller registers are modelled;
   input uses the native NeXT KMS keyboard and mouse), no SCC DMA, no second
   display.
-* The FPGA uses ~99% of its logic (~41,500 of 41,910 ALMs and 471 of 553 M10Ks
+* The FPGA uses 98.6% of its logic (41,343 of 41,910 ALMs and 473 of 553 M10Ks
   in the 56 / 28 / 84 MHz stock-`sys/` build), so fitter results can vary between
   seeds: a build is released only when it meets timing across all four corners
   on every clock domain.
