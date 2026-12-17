@@ -40,21 +40,22 @@ Changes since 20261010:
 * a unified 16-entry M10K KMS keyboard+mouse event FIFO, AT&T 7213 `!EN_EOP`
   multi-descriptor TX scatter-gather, hardware IEEE 802.3 FCS CRC-32, multicast
   filtering and RX deferral, persistent 64-byte MCCS1850 NVRAM on SD slot 6
-  (ROM-MAC seeded default + automatic blank `.nvr` initialization save), OSD
+  (64..512-byte `.nvr`/`.ram` safety guard, ROM-MAC seeded default, automatic
+  blank `.nvr` initialization save, and selective OSD patching), OSD
   `Boot display` (`Graphical` / `Verbose`), and an `ascal` pipeline fix for HDMI
   timing (`docs/ascal-timing-fix.md`);
 * the standard OSD layout (settings applied at reset), Power key and NMI
   buttons, Swap Alt/Win keys, a Network interface setting, and memory no
   larger than the SDRAM module.
 
-The current build meets timing across all four temperature/voltage corners on
-every clock, including HDMI (+0.238 ns HDMI setup, +0.313 ns `clk_cpu` setup at
-56 MHz, +1.474 ns `clk_vid` setup at 100 MHz, +0.037 ns worst hold, 0.000 TNS,
-41,403 of 41,910 ALMs [98.8%], 469 of 553 M10Ks [84.8%]). On hardware it
-installs and boots NeXTSTEP 3.3, prints Display PostScript jobs through `np0`,
-streams 44.1 kHz DSP56001 SSI audio, boots both NS 3.3 DSP monitors, plays Music
-Kit scores live with `playscore`, and passes `dsptest` in both 24 KB and 96 KB
-SRAM configurations.
+The current stock-`sys/` build meets timing across all four temperature/voltage
+corners on every clock, including HDMI (56 MHz CPU / 28 MHz System / 84 MHz
++90-deg SDRAM, +0.106 ns HDMI setup, +0.086 ns `clk_cpu` setup, +0.059 ns worst
+hold, 0.000 TNS; 41,343 of 41,910 ALMs, 98.6%, 473 of 553 M10Ks; Quartus 17.0.2,
+SEED 1). On hardware it installs and boots NeXTSTEP 3.3, prints Display
+PostScript jobs through `np0`, streams 44.1 kHz DSP56001 SSI audio, boots both
+NS 3.3 DSP monitors, plays Music Kit scores live with `playscore`, and passes
+`dsptest` in both 24 KB and 96 KB SRAM configurations.
 
 | Part | State |
 |---|---|
@@ -146,7 +147,7 @@ The menu follows the MiSTer OSD standard
 | Video > | P2: **Aspect ratio** and **Scale**, how the scaler fits the picture (see Display) |
 | Input > | P3: **Swap Alt/Win keys** (see Keyboard and mouse) and **Audio input** (Silence (default) or ADC via LTC2308) |
 | Serial & MIDI > | P4: **Serial port on UART** (A (default) or B: the SCC port wired to the MiSTer UART) and the MT32-pi settings (see Serial and MIDI) |
-| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command), **Boot display** (Graphical (default) or Verbose ROM POST), **Self test** (On / Off), **DSP memory** (24KB (default) or 96KB), **Laser Printer** (Letter (default), A4 or Off), and **NVRAM** (mount a 64-byte `.nvr`/`.bin`/`.ram` image on slot 6, plus manual **Save NVRAM** / **Load NVRAM**) |
+| Advanced > | P5: **Boot device** (SCSI disk (default), Prompt = stay at `NeXT>`, Network or Floppy; written to the NVRAM boot command), **Boot display** (Graphical (default) or Verbose ROM POST), **Self test** (On / Off), **DSP memory** (24KB (default) or 96KB), **Laser Printer** (Letter (default), A4 or Off), and **NVRAM** (mount a 64- to 512-byte `.nvr`/`.ram` image on slot 6, plus manual **Save NVRAM** / **Load NVRAM**) |
 | Changes pending | Shown while a changed setting is waiting for Apply and reset |
 | Apply and reset | Reset the machine with the current settings and close the OSD; the disk mounts stay |
 
@@ -154,12 +155,29 @@ The menu follows the MiSTer OSD standard
 else (Memory, Network interface, Video, Advanced) is taken at the next reset:
 Apply and reset, the MiSTer's reset button or the next core start. Until then
 "Changes pending" shows. The keyboard's reset (Win+Alt+keypad *) restarts
-the machine with the settings it is running. When a writable **NVRAM** image is
-mounted in **Advanced > NVRAM**, guest NVRAM changes (ROM monitor `p`, volume,
-brightness, boot command) auto-save ~1 second after each write and persist
-across resets and power cycles (blank files auto-initialize from the OSD
-defaults); without a mounted NVRAM file, power-on and OSD resets rebuild the
-default image from the OSD's boot device.
+the machine with the settings it is running. Without a mounted NVRAM file,
+power-on and OSD resets rebuild the default NVRAM image from the OSD's
+Memory, Self test and Boot device.
+
+**Persistent NVRAM.** Mount a file in **Advanced > NVRAM** to keep the NVRAM
+across power cycles. Guest changes (ROM monitor `p`, volume, brightness, boot
+command) are saved to it about 1 second after each write.
+
+- **Which files.** Only `.nvr` or `.ram` files of 64 to 512 bytes are used. To
+  start one, make an empty 512-byte file (all zeros): it is filled with the
+  default image from the OSD settings on the first mount. A larger file, such
+  as a ROM or a disk image picked by mistake, is ignored: nothing is read from
+  it or written to it.
+- **Auto-save only writes a file the core recognises:** one that loaded as a
+  valid NeXT NVRAM image, or a blank one. A file that is not blank but has no
+  valid NVRAM image is never overwritten by auto-save; use **Save NVRAM** to
+  write the current image to it on purpose. **Load NVRAM** reads the file
+  again and resets the machine.
+- **OSD settings with a file mounted.** The file's settings are kept over a
+  reset, except for the OSD options you changed: changing **Memory**, **Self
+  test** or **Boot device** and pressing **Apply and reset** writes just that
+  setting into the NVRAM, and the file is saved. Options you did not touch do
+  not override what the guest set, such as a boot command typed at `NeXT>`.
 
 All disk slots, the CD-ROM and the floppy included, are remembered and
 mounted again when the core starts.
@@ -400,8 +418,8 @@ and 31250 for MIDI).
 * No attached ADB peripherals (the TMC ADB controller registers are modelled;
   input uses the native NeXT KMS keyboard and mouse), no SCC DMA, no second
   display.
-* The FPGA uses 98.8% of its logic (41,403 of 41,910 ALMs and 469 of 553 M10Ks
-  in the current 56 / 28 / 84 MHz build), so fitter results can vary between
+* The FPGA uses 98.6% of its logic (41,343 of 41,910 ALMs and 473 of 553 M10Ks
+  in the 56 / 28 / 84 MHz stock-`sys/` build), so fitter results can vary between
   seeds: a build is released only when it meets timing across all four corners
   on every clock domain.
 
@@ -455,9 +473,9 @@ built `.rbf` combines all of these, so it is distributed under the GPL v3.
 ### Build switches in `NeXT-Color.qsf`
 
 The MiSTer framework (`sys/`) and the CPU core have compile-time switches.
-`sys/` is the stock framework except for two added switches
-(`MISTER_DISABLE_VGA_OSD` and `MISTER_DISABLE_SHADOWMASK`, below); keep them
-when updating `sys/`. This core sets these:
+`sys/` is the stock framework except for one added switch
+(`MISTER_DISABLE_VGA_OSD`, below); keep it when updating `sys/`. This core
+sets these:
 
 | Switch | Set | What it does |
 |---|---|---|
@@ -465,7 +483,6 @@ when updating `sys/`. This core sets these:
 | `MISTER_DISABLE_ALSA` | yes (since the first build, from the MacQuadra800 recipe) | Removes the path that mixes Linux-side (ALSA) audio into the core's audio output; the NeXT's own sound is not affected |
 | `MISTER_DISABLE_YC` | yes (2026-09-27) | Removes the composite / S-Video (Y/C) encoder of the analog output. The NeXT picture has a 61.3 kHz line rate (1120x832 at 68.4 Hz), which no composite or S-Video input can show, so the encoder never had a use here; its logic and multipliers are freed |
 | `MISTER_DISABLE_VGA_OSD` | yes (2026-09-27) | No OSD menu on the analog output; HDMI keeps its OSD. Not a stock switch: `sys/sys_top.v` carries it from MacQuadra800_MiSTer's `sys/` (the analog video passes straight through, and the core's OSD-open input reads 0, which this core does not use). Frees ~514 ALMs |
-| `MISTER_DISABLE_SHADOWMASK` | yes | Removes the CRT shadowmask overlay module on the HDMI path in `sys/sys_top.v` (unneeded on a flat 1120x832 workstation display), freeing ALMs and M10Ks |
 | `NEXT_NO_DSP` | no (on 2026-09-28 .. 2026-10-22) | Leaves the DSP56001 out; its registers read 0 |
 | `NEXT_DSP_ARM` | no | The DSP on the ARM (`rtl/tc_dsp.sv` + a Main from `next-color` with the DSP) instead of `rtl/tc_dsp56k.sv` in the FPGA |
 | `AP040_EXPERIMENTAL_XSTORE`, `AP040_EXPERIMENTAL_LEA` | yes | 68040 core options, as in the validated MacQuadra800 build: stores that cross a data-cache line, and a faster LEA/PEA address path |
@@ -521,7 +538,6 @@ MISTER_DISABLE_ADAPTIVE  | Disables adaptive scan lines
 MISTER_DISABLE_YC        | Disables the Y/C (composite / S-Video) output
 MISTER_DISABLE_ALSA      | Disables mixing Linux (ALSA) audio into the core's audio output
 MISTER_DISABLE_VGA_OSD   | No OSD on the analog output (added to this core's sys/, from MacQuadra800_MiSTer)
-MISTER_DISABLE_SHADOWMASK| Disables the HDMI shadowmask overlay (added to this core's sys/)
 MISTER_FB_PALETTE        | Framebuffer palette
 
 

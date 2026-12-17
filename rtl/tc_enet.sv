@@ -117,7 +117,7 @@ localparam [3:0] E_IDLE = 4'd0, E_TX = 4'd1, E_SEND = 4'd2, E_RXRD = 4'd3,
                  E_RXREQ = 4'd4, E_RXCHK = 4'd5, E_RXWAIT = 4'd6,
                  E_BTX = 4'd7, E_BRX = 4'd8, E_BRXEND = 4'd9,
                  E_TX_UNPACK = 4'd10, E_TX_CHAIN = 4'd11, E_PAD_FCS = 4'd12;
-reg   [3:0] est;
+(* syn_encoding = "user" *) reg   [3:0] est;
 reg  [11:0] tx_len;
 reg  [11:0] rx_len;
 reg  [11:0] pos;
@@ -159,6 +159,14 @@ wire        d_eq_h  = (bw_next[31:16] == d_mac_h);
 wire        d_eq_l  = (bw_next[15:0]  == {mac[2], mac[3]});
 wire        d_ff_h  = &bw_next[31:16];
 wire        d_ff_l  = &bw_next[15:0];
+wire [31:0] crc_next    = crc32_step(crc, strm_byte);
+wire        strm_unpack = (est == E_TX_UNPACK);
+wire        strm_brx    = (est == E_BRX) && brx_valid;
+wire        strm_pad    = (est == E_PAD_FCS) && (pos < 12'd60);
+wire        strm_fcs    = (est == E_PAD_FCS) && (pos >= 12'd60) && (fcs_cnt < 3'd4);
+wire        strm_push   = strm_unpack || strm_brx || strm_pad || strm_fcs;
+wire        strm_crc    = strm_unpack || strm_brx || strm_pad;
+wire        strm_hdr    = strm_unpack || strm_brx;
 
 integer i;
 always @(posedge clk) begin
@@ -187,6 +195,27 @@ always @(posedge clk) begin
 		b_p1    <= 1'b0;
 		b_p2    <= b_p1;
 		b_lane2 <= b_lane1;
+
+		if (strm_push) begin
+			bw <= bw_next[31:8];
+			if (!strm_pos[11]) begin
+				f_we    <= 1'b1;
+				f_waddr <= strm_pos[10:2];
+				f_wdata <= bw_next;
+				if (strm_crc) crc <= crc_next;
+			end
+		end
+		if (strm_hdr && !strm_pos[11]) begin
+			if (strm_pos == 12'd0) mcast <= strm_byte[0];
+			if (strm_pos == 12'd3) begin
+				dst_bc0 <= d_ff_h && d_ff_l;
+				dst_me0 <= d_eq_h && d_eq_l;
+			end
+			if (strm_pos == 12'd5) begin
+				bcast <= dst_bc0 && d_ff_h;
+				me    <= dst_me0 && d_eq_h;
+			end
+		end
 
 		case (est)
 		E_IDLE: begin
@@ -225,23 +254,7 @@ always @(posedge clk) begin
 			end
 		end
 		E_TX_UNPACK: begin
-			bw <= bw_next[31:8];
-			if (tx_len < 12'd2048) begin
-				f_we    <= 1'b1;
-				f_waddr <= tx_len[10:2];
-				f_wdata <= bw_next;
-				crc     <= crc32_step(crc, strm_byte);
-				if (tx_len == 12'd0) mcast <= strm_byte[0];
-				if (tx_len == 12'd3) begin
-					dst_bc0 <= d_ff_h && d_ff_l;
-					dst_me0 <= d_eq_h && d_eq_l;
-				end
-				if (tx_len == 12'd5) begin
-					bcast <= dst_bc0 && d_ff_h;
-					me    <= dst_me0 && d_eq_h;
-				end
-				tx_len <= tx_len + 12'd1;
-			end
+			if (!tx_len[11]) tx_len <= tx_len + 12'd1;
 			tx_sh  <= {tx_sh[23:0], 8'd0};
 			tx_rem <= tx_rem - 3'd1;
 			if (tx_rem == 3'd1) begin
@@ -299,22 +312,6 @@ always @(posedge clk) begin
 		end
 		E_BRX: begin
 			if (brx_valid) begin
-				bw <= bw_next[31:8];
-				if (pos < 12'd2048) begin
-					f_we    <= 1'b1;
-					f_waddr <= pos[10:2];
-					f_wdata <= bw_next;
-					crc     <= crc32_step(crc, strm_byte);
-				end
-				if (pos == 12'd0) mcast <= brx_data[0];
-				if (pos == 12'd3) begin
-					dst_bc0 <= d_ff_h && d_ff_l;
-					dst_me0 <= d_eq_h && d_eq_l;
-				end
-				if (pos == 12'd5) begin
-					bcast <= dst_bc0 && d_ff_h;
-					me    <= dst_me0 && d_eq_h;
-				end
 				pos <= pos + 12'd1;
 				if (pos + 12'd1 == {1'b0, brx_n}) est <= E_BRXEND;
 			end
@@ -329,26 +326,15 @@ always @(posedge clk) begin
 		end
 		E_PAD_FCS: begin
 			if (pos < 12'd60) begin
-				bw      <= bw_next[31:8];
-				f_we    <= 1'b1;
-				f_waddr <= pos[10:2];
-				f_wdata <= bw_next;
-				crc     <= crc32_step(crc, 8'h00);
-				pos     <= pos + 12'd1;
+				pos <= pos + 12'd1;
 			end
 			else if (fcs_cnt < 3'd4) begin
-				bw <= bw_next[31:8];
-				if (pos < 12'd2048) begin
-					f_we    <= 1'b1;
-					f_waddr <= pos[10:2];
-					f_wdata <= bw_next;
-				end
 				crc     <= {8'hFF, crc[31:8]};
 				pos     <= pos + 12'd1;
 				fcs_cnt <= fcs_cnt + 3'd1;
 			end
 			else begin
-				rx_len <= (pos > 12'd2048) ? 12'd2048 : pos;
+				rx_len <= pos[11] ? 12'd2048 : pos;
 				pos    <= 12'd0;
 				est    <= E_RXCHK;
 			end

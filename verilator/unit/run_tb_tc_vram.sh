@@ -13,9 +13,10 @@ RTL=("$ROOT/rtl/tc_dpram_dc.sv" "$ROOT/rtl/tc_vtiming.sv" "$ROOT/rtl/tc_bt463.sv
 TB=("$ROOT/verilator/ddr3_model.sv" "$ROOT/verilator/unit/tb_tc_vram.sv")
 
 echo "== lint (verilator)"
-verilator --lint-only -Wall --top-module tc_bt463 "$ROOT/rtl/tc_bt463.sv"
+PAI=(); verilator -Wno-PROCASSINIT -E /dev/null >/dev/null 2>&1 && PAI=(-Wno-PROCASSINIT)
+verilator --lint-only -Wall "${PAI[@]}" --top-module tc_bt463 "$ROOT/rtl/tc_bt463.sv"
 verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM \
-	-Wno-PINCONNECTEMPTY -Wno-EOFNEWLINE -Wno-SYNCASYNCNET -Wno-PROCASSINIT \
+	-Wno-PINCONNECTEMPTY -Wno-EOFNEWLINE -Wno-SYNCASYNCNET "${PAI[@]}" \
 	--top-module tc_vram "${RTL[@]}"
 
 echo "== verilator"

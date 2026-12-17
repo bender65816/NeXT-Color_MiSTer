@@ -387,15 +387,17 @@ end
 reg        key_lat_tgl;
 reg  [9:0] key_lat;
 reg  [6:0] kc_rom_q;
+// Keep kc_rom_q in a dedicated reset-free clocked process so Quartus 17 infers
+// an M10K ROM instead of rejecting synchronous read with reset (Info 276007).
+always_ff @(posedge clk) kc_rom_q <= keymap_rom[ps2_key[8:0]];
+
 always_ff @(posedge clk) begin
 	if (reset) begin
 		key_lat_tgl <= ps2_key[10];
 		key_lat     <= 10'd0;
-		kc_rom_q    <= 7'd0;
 	end else begin
 		key_lat_tgl <= ps2_key[10];
 		key_lat     <= ps2_key[9:0];
-		kc_rom_q    <= keymap_rom[ps2_key[8:0]];
 	end
 end
 
@@ -627,7 +629,7 @@ always_comb begin
 		mouse_tgl_n = ps2_mouse[24];
 		if (km_enable && mouse_polled) begin
 			kf_wdata = {1'b1, mouse16};
-			if (!st_km[6] && kf_empty) begin
+			if (!st_km[6] && (kf_empty || (!kf_wait && !kf_head[16] && !kbd_polled))) begin
 				post = 1'b1;
 				post_data = {16'h0100, mouse16};
 			end else if (!kf_full) begin
@@ -638,12 +640,11 @@ always_comb begin
 			end
 		end
 	end
-	else if (!st_km[6] && !kf_empty && !kf_wait && km_enable) begin
+	else if (!st_km[6] && !kf_empty && !kf_wait && km_enable &&
+	         (kf_head[16] ? mouse_polled : kbd_polled)) begin
 		kf_pop = 1'b1;
-		if (kf_head[16] ? mouse_polled : kbd_polled) begin
-			post = 1'b1;
-			post_data = {kf_head[16] ? 16'h0100 : 16'h1000, kf_head[15:0]};
-		end
+		post = 1'b1;
+		post_data = {kf_head[16] ? 16'h0100 : 16'h1000, kf_head[15:0]};
 	end
 
 	// kms_km_receive: magic key compare, else post the KM message

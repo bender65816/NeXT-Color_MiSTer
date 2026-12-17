@@ -60,22 +60,21 @@ module next_enet_bridge #(parameter CLK_HZ = 100000000)
 	// DDRAM access (through the arbiter in the emu top)
 	output reg        m_req,
 	output reg        m_we,
-	output reg [28:0] m_addr,       // 64-bit word address
+	output     [28:0] m_addr,       // 64-bit word address
 	output     [63:0] m_wdata,
 	input      [63:0] m_rdata,
 	input             m_ack
 );
 
 localparam [28:0] BASE      = 29'h03FE0000;   // byte 0x1FF00000
-localparam [28:0] A_MAGIC   = BASE + 29'h000;
-localparam [28:0] A_TXWPTR  = BASE + 29'h001;
-localparam [28:0] A_RXWPTR  = BASE + 29'h002;
-localparam [28:0] A_RXRPTR  = BASE + 29'h003;
-localparam [28:0] A_MAC     = BASE + 29'h004;
-localparam [28:0] A_MODE    = BASE + 29'h005;  // byte +0x28
-localparam [28:0] A_TXSLOT  = BASE + 29'h100;  // byte +0x800
-localparam [28:0] A_RXSLOT  = BASE + 29'h500;  // byte +0x2800
-localparam [28:0] SLOT_STRIDE = 29'h100;       // 2048 bytes
+localparam [11:0] A_MAGIC   = 12'h000;
+localparam [11:0] A_TXWPTR  = 12'h001;
+localparam [11:0] A_RXWPTR  = 12'h002;
+localparam [11:0] A_RXRPTR  = 12'h003;
+localparam [11:0] A_MAC     = 12'h004;
+localparam [11:0] A_MODE    = 12'h005;        // byte +0x28
+localparam [11:0] A_TXSLOT  = 12'h100;        // byte +0x800
+localparam [11:0] A_RXSLOT  = 12'h500;        // byte +0x2800
 
 localparam [63:0] MAGIC = 64'h4E58544554483032;  // "NXTETH02": NET_MODE is valid
 
@@ -110,7 +109,9 @@ localparam S_OFF        = 5'd0,
 	       S_WAIT       = 5'd19,
 	       S_INIT_MODE  = 5'd20;
 
-reg [4:0] st, ret;
+(* syn_encoding = "user" *) reg [4:0] st, ret;
+reg [11:0] m_off;
+assign m_addr = {BASE[28:12], m_off};
 
 reg [63:0] tx_wptr, rx_rptr;
 reg [10:0] pos;                  // byte position within the frame
@@ -129,26 +130,39 @@ reg        disable_pending;
 // separate m_wdata, op_rdata, and rx_wptr registers and an 8:1 lane mux).
 assign m_wdata = pack;
 
-// one DDR3 op with return state
+// Single-call-site DDR3 op trigger (avoids duplicating 64-bit pack / address muxes)
+reg        op_go, op_we;
+reg [11:0] op_off;
+reg [63:0] op_data;
+(* syn_encoding = "user" *) reg [4:0] op_ret;
+
+/* verilator lint_off BLKSEQ */
 task automatic ddr_op;
 	input        we;
-	input [28:0] a;
+	input [11:0] a;
 	input [63:0] d;
 	input  [4:0] nxt;
 	begin
-		m_req <= 1;
-		m_we <= we;
-		m_addr <= a;
-		if (we) pack <= d;
-		ret <= nxt;
-		st <= S_WAIT;
+		op_go   = 1'b1;
+		op_we   = we;
+		op_off  = a;
+		op_data = d;
+		op_ret  = nxt;
 	end
 endtask
+/* verilator lint_on BLKSEQ */
 
-wire [28:0] tx_slot_base = A_TXSLOT + SLOT_STRIDE * tx_wptr[1:0];
-wire [28:0] rx_slot_base = A_RXSLOT + SLOT_STRIDE * rx_rptr[1:0];
+wire [11:0] tx_slot_base = A_TXSLOT + {2'b00, tx_wptr[1:0], 8'h00};
+wire [11:0] rx_slot_base = A_RXSLOT + {2'b00, rx_rptr[1:0], 8'h00};
 
 always @(posedge clk) begin
+	/* verilator lint_off BLKSEQ */
+	op_go   = 1'b0;
+	op_we   = 1'b0;
+	op_off  = 12'd0;
+	op_data = 64'd0;
+	op_ret  = S_IDLE;
+	/* verilator lint_on BLKSEQ */
 	btx_rd <= 0;
 	btx_done <= 0;
 	brx_start <= 0;
@@ -160,7 +174,7 @@ always @(posedge clk) begin
 		st <= S_INIT_CLEAR;
 		m_req <= 0;
 		m_we <= 0;
-		m_addr <= 0;
+		m_off <= 0;
 		tx_wptr <= 0;
 		rx_rptr <= 0;
 		pollcnt <= 0;
@@ -256,7 +270,7 @@ always @(posedge clk) begin
 			end
 		end
 		S_TX_WRITE: begin
-			ddr_op(1, tx_slot_base + 29'd1 + {21'd0, pos[10:3]}, pack,
+			ddr_op(1, tx_slot_base + 12'd1 + {4'd0, pos[10:3]}, pack,
 			       (pos + 11'd1 >= cur_len) ? S_TX_HDR : S_TX_PACK);
 		end
 		S_TX_PACK: begin
@@ -297,7 +311,7 @@ always @(posedge clk) begin
 			else begin
 				brx_start <= 1;
 				brx_len <= pack[10:0];
-				ddr_op(0, rx_slot_base + 29'd1, 64'd0, S_RX_READ);
+				ddr_op(0, rx_slot_base + 12'd1, 64'd0, S_RX_READ);
 			end
 		end
 		S_RX_READ: begin
@@ -310,7 +324,7 @@ always @(posedge clk) begin
 			pack <= {8'h00, pack[63:8]};
 			if (pos + 11'd1 >= cur_len) st <= S_RX_RPTR;
 			else if (lane == 3'd7)
-				ddr_op(0, rx_slot_base + 29'd2 + {21'd0, pos[10:3]}, 64'd0, S_RX_READ);
+				ddr_op(0, rx_slot_base + 12'd2 + {4'd0, pos[10:3]}, 64'd0, S_RX_READ);
 			else lane <= lane + 1'd1;
 			pos <= pos + 1'd1;
 		end
@@ -333,6 +347,15 @@ always @(posedge clk) begin
 
 		default: st <= S_IDLE;
 		endcase
+
+		if (op_go) begin
+			m_req <= 1'b1;
+			m_we  <= op_we;
+			m_off <= op_off;
+			if (op_we) pack <= op_data;
+			ret   <= op_ret;
+			st    <= S_WAIT;
+		end
 	end
 end
 

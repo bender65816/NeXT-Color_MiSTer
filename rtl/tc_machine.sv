@@ -117,6 +117,7 @@ module tc_machine
 	input       [7:0] nv_wdata,
 	output      [7:0] nv_rdata,
 	output            nv_dirty,
+	output            nv_owned,           // the mounted NVRAM file is safe to auto-save
 
 	// SCSI targets on MiSTer SD slots (tc_scsi: hps_io 8-bit buffer, WIDE=0).
 	// Slots 0, 1 = disks (targets 0, 1), 3 = CD-ROM (target 3, and the
@@ -540,7 +541,7 @@ tc_scr #(.CLK_HZ(CLK_HZ)) scr (
 	.timestamp(timestamp), .ram_cfg(ram_cfg), .pot_on(pot_on), .verbose_pot(verbose_pot), .rom_mac(rom_mac), .boot_cmd(boot_cmd),
 	.power_key(kms_power_key), .int_power(int_power),
 	.nv_present(nv_present), .nv_load_start(nv_load_start), .nv_load_done(nv_load_done),
-	.nv_wr(nv_wr), .nv_addr(nv_addr), .nv_wdata(nv_wdata), .nv_rdata(nv_rdata), .nv_dirty(nv_dirty),
+	.nv_wr(nv_wr), .nv_addr(nv_addr), .nv_wdata(nv_wdata), .nv_rdata(nv_rdata), .nv_dirty(nv_dirty), .nv_owned(nv_owned),
 	.led(led), .timer_ipl7(timer_ipl7), .softint(softint),
 	.dsp_reset_n(), .scr2_out(scr2)
 );
