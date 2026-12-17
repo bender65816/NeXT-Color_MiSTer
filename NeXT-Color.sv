@@ -72,7 +72,7 @@ localparam CONF_STR = {
 	// UART...,MIDI: Main's UART menu (None/PPP/Console/MIDI/Modem; MIDI runs
 	// midilink -> FluidSynth/MUNT/USB MIDI on /dev/ttyS1).  Main shows it only
 	// for cores that declare their speeds here.
-	"NeXT-Color;UART9600:19200:38400:57600,MIDI;",
+	"NeXT-Color;UART9600:19200:38400:57600:115200,MIDI;",
 	"-;",
 	// MiSTer OSD standard (danifunker/hp9000-715_MiSTer docs/osd-standard.md).
 	// Settings other than the media, Input and the P1 buttons take effect at
@@ -85,6 +85,7 @@ localparam CONF_STR = {
 	// which also carries the target-response windows, rtl/tc_scsi.sv).
 	"SC0,HDAVHDIMG,Pri. disk (ID 0);",
 	"SC1,HDAVHDIMG,Disk (ID 1);",
+	"SC2,HDAVHDIMG,Disk (ID 2);",
 	"SC3,ISOCUEBINCHD,CD-ROM (ID 3);",
 	// slot 4: the 2.88 MB floppy drive (rtl/next_floppy.sv; 720K, 1.44M and
 	// 2.88M images, the geometry follows the size).  Same slot and
@@ -125,6 +126,7 @@ localparam CONF_STR = {
 	// Input acts at once (not latched)
 	"P3O[9],Swap Alt/Win keys,No,Yes;",
 	"P3O[16],Audio input,Silence,ADC;",
+	"P3O[21:20],ADC gain,0 dB,+6 dB,+12 dB,-6 dB;",
 
 	// tc_scc, at once: which serial port is the MiSTer UART (Main's UART
 	// menu, e.g. MIDI: NeXTSTEP's MIDI unit 0 is port A, unit 1 is port B)
@@ -142,7 +144,7 @@ localparam CONF_STR = {
 	"h1P4O[31:29],SoundFont,0,1,2,3,4,5,6,7;",
 	"h1P4R[40],Reset Hanging Notes;",
 
-	"P5O[8:6],Boot device,SCSI disk,Prompt,Network,Floppy;",
+	"P5O[8:6],Boot device,SCSI disk,Prompt,Network,Floppy,CD-ROM;",
 	"P5O[17],Boot display,Graphical,Verbose;",
 	"P5O[5],Self test,On,Off;",
 	"P5O[15],DSP memory,24KB,96KB;",
@@ -194,7 +196,7 @@ wire [26:0] ioctl_addr;
 wire  [7:0] ioctl_dout;
 
 // SD slots (NeXT_MiSTer NeXT.sv): WIDE=0 because tc_scsi keeps next_scsi's
-// 8-bit sd_buff port; slots 0..3 = SCSI (slot 2 unused, slot 3 = CD-ROM),
+// 8-bit sd_buff port; slots 0..2 = SCSI disks, slot 3 = CD-ROM,
 // slot 4 = 2.88 MB floppy, slot 5 = reserved for MO in Main_MiSTer,
 // slot 6 = persistent NVRAM (VDNUM 7).
 wire  [6:0] img_mounted_v, sd_ack_v;
@@ -375,6 +377,18 @@ wire [1:0] mem_max  = !sdram_sz[15]          ? 2'd3 :
                       (sdram_sz[1:0] == 2'd0) ? 2'd1 : sdram_sz[1:0];
 wire [1:0] mem_rank = (mem_want > mem_max) ? mem_max : mem_want;
 
+// Track which SCSI disk slots below the CD-ROM (targets 0..2) are mounted so
+// the CD-ROM boot command "sd(N,0,0)" uses the ROM's scan-order unit index N.
+reg [2:0] sd_lower_mounted;
+initial sd_lower_mounted = 3'b000;
+integer smk;
+always @(posedge clk_sys) begin
+	for (smk = 0; smk < 3; smk = smk + 1)
+		if (img_mounted_v[smk]) sd_lower_mounted[smk] <= (img_size != 64'd0);
+end
+wire [1:0] cd_boot_unit = {1'b0, sd_lower_mounted[0]} + {1'b0, sd_lower_mounted[1]} +
+                          {1'b0, sd_lower_mounted[2]};
+
 // Machine configuration, sampled while the machine is in reset.
 reg  [1:0] ram_cfg     = 2'd0;
 reg        pot_on      = 1'b1;
@@ -388,6 +402,7 @@ always @(posedge clk_sys) if (config_reset) begin
 	3'd0:    boot_cmd <= {"sd", 80'd0};
 	3'd2:    boot_cmd <= {"en", 80'd0};
 	3'd3:    boot_cmd <= {"fd", 80'd0};
+	3'd4:    boot_cmd <= {"sd(", 8'("0" + {6'd0, cd_boot_unit}), ",0,0)", 24'd0};
 	default: boot_cmd <= 96'd0;
 	endcase
 end
@@ -533,6 +548,7 @@ next_audio_adc #(.CLK_REAL_HZ(CLK_SYS_HZ)) adc_input
 (
 	.clk(clk_sys),
 	.reset(reset),
+	.boost(status[21:20]),
 	.ADC_BUS(ADC_BUS),
 	.audio_in(adc_audio_in),
 	.audio_in_wb(adc_audio_in_wb)

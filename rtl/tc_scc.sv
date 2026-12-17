@@ -31,7 +31,7 @@ module tc_scc
 	output            dtr_b_n
 );
 
-reg [31:0] clksel;
+reg [7:0] clkb;
 
 reg        busy;
 reg        pend_we;
@@ -56,39 +56,91 @@ wire       chip = ((stb && !a2 && !busy && be != 4'd0) || (busy && !gap_wait));
 wire [1:0] eff_reg_i = chip ? reg_i : last_reg_i;
 wire [7:0] scc_dout;
 
-localparam [25:0] HZ_3684 = 26'd3686400;
-localparam [25:0] HZ_4000 = 26'd4000000;
-localparam [25:0] HZ_10M  = 26'd10000000;
-localparam [25:0] HZ_CLK  = CLK_HZ;
+reg en_3684, en_4000, en_10m;
+generate if (CLK_HZ == 28000000) begin : g_clk28m
+	reg [12:0] acc_3684;
+	reg  [2:0] cnt_4000;
+	reg  [3:0] acc_10m;
+	always @(posedge clk) begin
+		if (reset) begin
+			acc_3684 <= 13'd0; cnt_4000 <= 3'd0; acc_10m <= 4'd0;
+			en_3684  <= 1'b0;  en_4000  <= 1'b0; en_10m  <= 1'b0;
+		end else begin
+			if (acc_3684 >= 13'd3799) begin
+				acc_3684 <= acc_3684 - 13'd3799;
+				en_3684  <= 1'b1;
+			end else begin
+				acc_3684 <= acc_3684 + 13'd576;
+				en_3684  <= 1'b0;
+			end
+			if (cnt_4000 == 3'd6) begin
+				cnt_4000 <= 3'd0;
+				en_4000  <= 1'b1;
+			end else begin
+				cnt_4000 <= cnt_4000 + 3'd1;
+				en_4000  <= 1'b0;
+			end
+			if (acc_10m >= 4'd9) begin
+				acc_10m <= acc_10m - 4'd9;
+				en_10m  <= 1'b1;
+			end else begin
+				acc_10m <= acc_10m + 4'd5;
+				en_10m  <= 1'b0;
+			end
+		end
+	end
+end else begin : g_clk_gen
+	localparam [25:0] HZ_3684 = 26'd3686400;
+	localparam [25:0] HZ_4000 = 26'd4000000;
+	localparam [25:0] HZ_10M  = 26'd10000000;
+	localparam [25:0] HZ_CLK  = CLK_HZ;
+	reg [25:0] acc_3684, acc_4000, acc_10m;
+	always @(posedge clk) begin
+		if (reset) begin
+			acc_3684 <= 26'd0; acc_4000 <= 26'd0; acc_10m <= 26'd0;
+			en_3684  <= 1'b0;  en_4000  <= 1'b0;  en_10m  <= 1'b0;
+		end else begin
+			en_3684 <= 1'b0;
+			en_4000 <= 1'b0;
+			en_10m  <= 1'b0;
+			if (acc_3684 + HZ_3684 >= HZ_CLK) begin acc_3684 <= acc_3684 + HZ_3684 - HZ_CLK; en_3684 <= 1'b1; end
+			else acc_3684 <= acc_3684 + HZ_3684;
+			if (acc_4000 + HZ_4000 >= HZ_CLK) begin acc_4000 <= acc_4000 + HZ_4000 - HZ_CLK; en_4000 <= 1'b1; end
+			else acc_4000 <= acc_4000 + HZ_4000;
+			if (acc_10m + HZ_10M >= HZ_CLK) begin acc_10m <= acc_10m + HZ_10M - HZ_CLK; en_10m <= 1'b1; end
+			else acc_10m <= acc_10m + HZ_10M;
+		end
+	end
+end endgenerate
 
-reg [25:0] acc_3684 = 0, acc_4000 = 0, acc_10m = 0;
-reg        en_3684, en_4000, en_10m;
+reg [1:0] div_4m;
 always @(posedge clk) begin
-	en_3684 <= 1'b0;
-	en_4000 <= 1'b0;
-	en_10m  <= 1'b0;
-	if (acc_3684 + HZ_3684 >= HZ_CLK) begin acc_3684 <= acc_3684 + HZ_3684 - HZ_CLK; en_3684 <= 1'b1; end
-	else acc_3684 <= acc_3684 + HZ_3684;
-	if (acc_4000 + HZ_4000 >= HZ_CLK) begin acc_4000 <= acc_4000 + HZ_4000 - HZ_CLK; en_4000 <= 1'b1; end
-	else acc_4000 <= acc_4000 + HZ_4000;
-	if (acc_10m + HZ_10M >= HZ_CLK) begin acc_10m <= acc_10m + HZ_10M - HZ_CLK; en_10m <= 1'b1; end
-	else acc_10m <= acc_10m + HZ_10M;
+	if (reset) div_4m <= 2'd0;
+	else if (en_4000) div_4m <= div_4m + 2'd1;
 end
+wire en_2000   = en_4000 && div_4m[0];
+wire clk_2m_sq = div_4m[0];
+wire clk_1m_sq = div_4m[1];
 
-wire [7:0] clkb     = clksel[31:24];
+wire [7:0] clk_wbyte = (be[3] ? wdata[31:24] : 8'h00) | (be[2] ? wdata[23:16] : 8'h00) |
+                       (be[1] ? wdata[15:8]  : 8'h00) | (be[0] ? wdata[7:0]   : 8'h00);
 wire       pclk_en  = (clkb[5:4] == 2'd3) ? en_10m  :
                       (clkb[5:4] != 2'd0) ? en_4000 : en_3684;
 wire       rtxca_en = (clkb[1:0] == 2'd0) ? en_3684 :
                       (clkb[1:0] == 2'd1) ? en_10m  :
-                      (clkb[1:0] == 2'd2) ? en_4000 : 1'b0;
+                      (clkb[1:0] == 2'd2) ? en_4000 : en_2000;
 wire       rtxcb_en = (clkb[3:2] == 2'd0) ? en_3684 :
                       (clkb[3:2] == 2'd1) ? en_10m  :
-                      (clkb[3:2] == 2'd2) ? en_4000 : 1'b0;
+                      (clkb[3:2] == 2'd2) ? en_4000 : en_2000;
+wire       trxc_a   = (clkb[1:0] == 2'd3) ? clk_2m_sq :
+                      (clkb[1:0] == 2'd1) ? clk_1m_sq : 1'b0;
+wire       trxc_b   = (clkb[3:2] == 2'd3) ? clk_2m_sq :
+                      (clkb[3:2] == 2'd1) ? clk_1m_sq : 1'b0;
 
 reg clk_rst;
 reg scc_rst_n;
 always @(posedge clk) begin
-	clk_rst   <= stb && a2 && we && be[3] && clkb[7] && !wdata[31];
+	clk_rst   <= stb && a2 && we && (be != 4'd0) && clkb[7] && !clk_wbyte[7];
 	scc_rst_n <= !(reset || clk_rst);
 end
 
@@ -96,7 +148,7 @@ always @(posedge clk) begin : bus_seq
 	reg [31:0] rmerge;
 	ack <= 1'b0;
 	if (reset) begin
-		clksel     <= 32'd0;
+		clkb       <= 8'd0;
 		rdata      <= 32'd0;
 		busy       <= 1'b0;
 		pend_we    <= 1'b0;
@@ -108,13 +160,8 @@ always @(posedge clk) begin : bus_seq
 	end
 	else if (stb && a2) begin
 		ack   <= 1'b1;
-		rdata <= clksel;
-		if (we) begin
-			if (be[3]) clksel[31:24] <= wdata[31:24];
-			if (be[2]) clksel[23:16] <= wdata[23:16];
-			if (be[1]) clksel[15:8]  <= wdata[15:8];
-			if (be[0]) clksel[7:0]   <= wdata[7:0];
-		end
+		rdata <= {4{clkb}};
+		if (we && be != 4'd0) clkb <= clk_wbyte;
 	end
 	else if (stb && !a2 && !busy && be == 4'd0) begin
 		ack   <= 1'b1;
@@ -179,10 +226,10 @@ z8530_scc #(
 
 	.int_n(int_n), .intack_n(1'b1),
 
-	.rxca(1'b0), .txca(1'b0), .rxda(rxd_a), .txda(txd_a),
+	.rxca(trxc_a), .txca(trxc_a), .rxda(rxd_a), .txda(txd_a),
 	.ctsa_n(cts_a_n), .dcda_n(dcd_a_n), .synca_n(1'b1), .rtsa_n(rts_a_n), .dtra_n(dtr_a_n),
 
-	.rxcb(1'b0), .txcb(1'b0), .rxdb(rxd_b), .txdb(txd_b),
+	.rxcb(trxc_b), .txcb(trxc_b), .rxdb(rxd_b), .txdb(txd_b),
 	.ctsb_n(cts_b_n), .dcdb_n(dcd_b_n), .syncb_n(1'b1), .rtsb_n(rts_b_n), .dtrb_n(dtr_b_n)
 );
 

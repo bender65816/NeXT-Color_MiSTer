@@ -185,6 +185,7 @@ reg        brg_out_a_d, brg_out_b_d;
 // Serial TX state machines
 (* syn_encoding = "user" *) reg [3:0]  tx_state_a, tx_state_b;
 reg [7:0]  tx_shift_a, tx_shift_b;
+reg        tx_par_a, tx_par_b;
 reg [3:0]  tx_bit_cnt_a, tx_bit_cnt_b;
 reg [5:0]  tx_sample_cnt_a, tx_sample_cnt_b;  // clock-mode timing counters (x1/16/32/64)
 reg        tx_out_a, tx_out_b;
@@ -443,10 +444,10 @@ always @(posedge clk or negedge reset_n) begin
         rxcb_sync_c <= {rxcb_sync_c[1:0], rxcb_sync_s[2]};
         txca_sync_c <= {txca_sync_c[1:0], txca_sync_s[2]};
         txcb_sync_c <= {txcb_sync_c[1:0], txcb_sync_s[2]};
-        ctsa_sync   <= {ctsa_sync[1:0], ctsa_n};
-        ctsb_sync   <= {ctsb_sync[1:0], ctsb_n};
-        dcda_sync   <= {dcda_sync[1:0], dcda_n};
-        dcdb_sync   <= {dcdb_sync[1:0], dcdb_n};
+        ctsa_sync   <= {ctsa_sync[1:0], wr14_a[4] ? rtsa_n : ctsa_n};
+        ctsb_sync   <= {ctsb_sync[1:0], wr14_b[4] ? rtsb_n : ctsb_n};
+        dcda_sync   <= {dcda_sync[1:0], wr14_a[4] ? dtra_n : dcda_n};
+        dcdb_sync   <= {dcdb_sync[1:0], wr14_b[4] ? dtrb_n : dcdb_n};
         synca_sync  <= {synca_sync[1:0], synca_n};
         syncb_sync  <= {syncb_sync[1:0], syncb_n};
     end
@@ -763,10 +764,27 @@ wire        two_stop_bits_a_s = (wr4_a_s[3:2] == 2'b11);
 wire        x1_mode_a_s      = (wr4_a_s[7:6] == 2'b00);
 wire [5:0]  clk_mult_a_s     = get_clk_mult(wr4_a_s[7:6]);
 
+function automatic calc_tx_parity;
+    input [7:0] d;
+    input [1:0] sel_bits;
+    input       even_p;
+    reg   [7:0] m;
+    begin
+        case (sel_bits)
+            2'b00: m = {3'b000, d[4:0]};
+            2'b01: m = {1'b0,   d[6:0]};
+            2'b10: m = {2'b00,  d[5:0]};
+            2'b11: m = d;
+        endcase
+        calc_tx_parity = (^m) ^ (~even_p);
+    end
+endfunction
+
 always @(posedge clk or negedge sreset_n_a) begin
     if (!sreset_n_a) begin
         tx_state_a            <= TX_IDLE;
         tx_shift_a            <= 8'hFF;
+        tx_par_a              <= 1'b0;
         tx_bit_cnt_a          <= 4'd0;
         tx_sample_cnt_a       <= 6'd0;
         tx_out_a              <= 1'b1;
@@ -794,6 +812,7 @@ always @(posedge clk or negedge sreset_n_a) begin
                     tx_sample_cnt_a <= 6'd0;
                     if (!tx_fifo_rempty_a && tx_cts_ok_a_s) begin
                         tx_shift_a            <= tx_fifo_rdata_a;
+                        tx_par_a              <= calc_tx_parity(tx_fifo_rdata_a, wr5_a_s[6:5], wr4_a_s[1]);
                         tx_fifo_ren_a_s       <= 1'b1;    // pop the FIFO
                         tx_byte_grab_toggle_a <= ~tx_byte_grab_toggle_a; // notify clk
                         tx_state_a            <= TX_START;
@@ -824,8 +843,8 @@ always @(posedge clk or negedge sreset_n_a) begin
                 end
 
                 TX_PARITY: begin
-                    // WR4[1]: 1 = Even parity, 0 = Odd parity (per Z8530 datasheet)
-                    tx_out_a        <= ^tx_shift_a ^ ~wr4_a_s[1];
+                    // WR4[1]: 1 = Even parity, 0 = Odd parity (latched pre-shift)
+                    tx_out_a        <= tx_par_a;
                     tx_sample_cnt_a <= tx_sample_cnt_a + 1'b1;
                     if (tx_sample_cnt_a == clk_mult_a_s) begin
                         tx_sample_cnt_a <= 6'd0;
@@ -873,6 +892,7 @@ always @(posedge clk or negedge sreset_n_b) begin
     if (!sreset_n_b) begin
         tx_state_b            <= TX_IDLE;
         tx_shift_b            <= 8'hFF;
+        tx_par_b              <= 1'b0;
         tx_bit_cnt_b          <= 4'd0;
         tx_sample_cnt_b       <= 6'd0;
         tx_out_b              <= 1'b1;
@@ -900,6 +920,7 @@ always @(posedge clk or negedge sreset_n_b) begin
                     tx_sample_cnt_b <= 6'd0;
                     if (!tx_fifo_rempty_b && tx_cts_ok_b_s) begin
                         tx_shift_b            <= tx_fifo_rdata_b;
+                        tx_par_b              <= calc_tx_parity(tx_fifo_rdata_b, wr5_b_s[6:5], wr4_b_s[1]);
                         tx_fifo_ren_b_s       <= 1'b1;
                         tx_byte_grab_toggle_b <= ~tx_byte_grab_toggle_b;
                         tx_state_b            <= TX_START;
@@ -930,8 +951,8 @@ always @(posedge clk or negedge sreset_n_b) begin
                 end
 
                 TX_PARITY: begin
-                    // WR4[1]: 1 = Even parity, 0 = Odd parity (per Z8530 datasheet)
-                    tx_out_b        <= ^tx_shift_b ^ ~wr4_b_s[1];
+                    // WR4[1]: 1 = Even parity, 0 = Odd parity (latched pre-shift)
+                    tx_out_b        <= tx_par_b;
                     tx_sample_cnt_b <= tx_sample_cnt_b + 1'b1;
                     if (tx_sample_cnt_b == clk_mult_b_s) begin
                         tx_sample_cnt_b <= 6'd0;
@@ -1472,7 +1493,7 @@ reg zc_latch_a, zc_latch_b;
 
 assign rr0_a = {
     break_a_c,
-    tx_underrun_a_c,
+    (wr4_a[5:4] != 2'b10) | tx_underrun_a_c,
     ~ctsa_sync[2],
     ~synca_sync[2],
     ~dcda_sync[2],
@@ -1483,7 +1504,7 @@ assign rr0_a = {
 
 assign rr0_b = {
     break_b_c,
-    tx_underrun_b_c,
+    (wr4_b[5:4] != 2'b10) | tx_underrun_b_c,
     ~ctsb_sync[2],
     ~syncb_sync[2],
     ~dcdb_sync[2],
@@ -1564,9 +1585,9 @@ assign rr3_a = (IP_DATASHEET != 0) ? {
 assign rr8_a = rx_fifo_rdata_a;
 assign rr8_b = rx_fifo_rdata_b;
 
-// RR10 - Miscellaneous Status (bit 1 = Loop Sending)
-assign rr10_a = {6'b0, wr14_a[4] & tx_active_a_c, 1'b0};
-assign rr10_b = {6'b0, wr14_b[4] & tx_active_b_c, 1'b0};
+// RR10 - Miscellaneous Status (bit 4 = Loop Sending, bit 1 = On Loop)
+assign rr10_a = {3'b0, wr10_a[2] & tx_active_a_c, 2'b0, wr10_a[2], 1'b0};
+assign rr10_b = {3'b0, wr10_b[2] & tx_active_b_c, 2'b0, wr10_b[2], 1'b0};
 
 // RR12/RR13 - BRG Time Constant (readable)
 assign rr12_a = wr12_a;
@@ -1684,12 +1705,12 @@ always @(posedge clk or negedge reset_n) begin
         // only with TxIE on, and a grab in the same clock as a write wins
         // (a spare interrupt finds TBE and returns; a lost one stalls TX).
         if (IP_DATASHEET != 0) begin
-            if (tx_byte_grab_pulse_a && wr1_a[1])
+            if (tx_byte_grab_pulse_a)
                 tx_int_pend_a <= 1'b1;
             else if (reset_tx_int_cmd_a || tx_fifo_wen_a)
                 tx_int_pend_a <= 1'b0;
 
-            if (tx_byte_grab_pulse_b && wr1_b[1])
+            if (tx_byte_grab_pulse_b)
                 tx_int_pend_b <= 1'b1;
             else if (reset_tx_int_cmd_b || tx_fifo_wen_b)
                 tx_int_pend_b <= 1'b0;
