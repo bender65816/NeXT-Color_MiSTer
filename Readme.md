@@ -50,9 +50,10 @@ Changes since 20261010:
 
 The current stock-`sys/` build meets timing across all four temperature/voltage
 corners on every clock, including HDMI (56 MHz CPU / 28 MHz System / 84 MHz
-+90-deg SDRAM, +0.233 ns Slow 100C / +0.141 ns Slow -40C HDMI setup, +0.277 ns
-`clk_cpu` setup, +0.074 ns worst hold, 0.000 TNS; 41,389 of 41,910 ALMs, 98.8%,
-477 of 553 M10Ks; Quartus 17.0.2, SEED 3). On hardware it installs and boots
++144-deg SDRAM, +0.142 ns Slow 100C / +0.077 ns Slow -40C HDMI setup, +0.024 ns
+Slow 100C / +0.578 ns Slow -40C `clk_cpu` setup, +0.064 ns worst hold, 0.000 TNS;
+41,204 of 41,910 ALMs, 98.3%, 484 of 553 M10Ks; Quartus 17.0.2, SEED 3). On
+hardware it installs and boots
 NeXTSTEP 3.3, prints Display PostScript jobs through `np0`, streams 44.1 kHz
 DSP56001 SSI audio, boots both NS 3.3 DSP monitors, plays Music Kit scores live
 with `playscore`, and passes `dsptest` in both 24 KB and 96 KB SRAM
@@ -61,17 +62,17 @@ configurations.
 | Part | State |
 |---|---|
 | CPU | 68040 at 56 MHz on a 28 MHz machine bus (the pipelined AP68040), FPU, MMU, hardware `RESET` output |
-| Memory | 16, 32 (default), 64 or 128 MB in 84 MHz +90-deg phase-shifted SDRAM, no more than the SDRAM module |
+| Memory | 16, 32 (default), 64 or 128 MB in 84 MHz +144-deg (+4.76 ns) phase-shifted SDRAM, no more than the SDRAM module |
 | Video | 1120x832 at 68.4 Hz, full Bt463 RAMDAC scan-out pipeline (dual-clock 528x24 palette, 16x24 Window Type Table, read/blink masks, overlays, cursor, 64-bit QWORD VRAM write coalescing, TMC timing) |
 | Keyboard and mouse | PS/2 keyboard and mouse via unified 16-entry M10K KMS event FIFO + M10K keymap |
-| SCSI | Three hard disks (`FORMAT UNIT` / `MODE SELECT` / `READ(12)` / `WRITE(12)` & `.vhd` support on IDs 0, 1, 2) and a CD-ROM drive (ID 3) with 44.1 kHz Redbook CDDA streaming |
+| SCSI | Three hard disks (`FORMAT UNIT` / `MODE SELECT` / `READ(12)` / `WRITE(12)`, `.vhd` support, dual-bank SDP M10K ping-pong read-ahead & 2-way LRU sector cache on IDs 0, 1, 2) and a CD-ROM drive (ID 3) with 44.1 kHz Redbook CDDA streaming |
 | Floppy | 2.88 MB 82077AA drive (720K, 1.44M and 2.88M images; `MT=1` multi-track, `bfd` boot & runtime `fdform` formatting) |
 | Ethernet | AT&T 7213 on the MiSTer's LAN (`!EN_EOP` scatter-gather TX, IEEE 802.3 FCS CRC-32, unicast, broadcast, multicast, RX backpressure deferral) |
 | Sound out | 16-bit stereo, 44.1 and 22.05 kHz + `$C7` `ASNDOUT`, 3-way saturating mix (KMS + Redbook CDDA + DSP56001 SSI) with 44.1 -> 48 kHz linear interpolation |
 | Sound in | 8,012 Hz mono G.711 mu-law CODEC + 44.1 kHz wideband DSP SSI tap via DE10-Nano LTC2308 ADC (OSD 0/+6/+12/-6 dB gain), TDMA channel 2, and KMS `$C7` digital loopback |
 | DSP56001 | In the FPGA, 14 MIPS, switchable 24 KB (8K words) or 96 KB (32K words) external SRAM, full 44.1 kHz SSI serial audio (`X:$FFEC..$FFEF`, `P:$000C..$0012`); Sound Kit and Music Kit work |
 | Laser printer | Online virtual NeXT 400/300 DPI Laser Printer (`$0200F000` + `C_PRINTER` TDMA, OSD `Letter` / `A4` / `Off`; NeXTSTEP `np0` / `lpr` Display PostScript printing) |
-| Serial ports | Z8530 SCC, ports A and B (3.6864 / 10 / 4 / 2 MHz clock mux, framing error, BRG zero-count, `UART_RTS/CTS/DTR/DSR`): 9600-115200 baud console on MiSTer UART, MIDI to an MT32-pi |
+| Serial ports | Z8530 SCC, ports A and B (64-byte M10K RX FIFOs, `WR3[5]` Auto-Enables `/RTS`/`/CTS` flow control, 3.6864 / 10 / 4 / 2 MHz clock mux, framing error, BRG zero-count, `UART_RTS/CTS/DTR/DSR`): 9600-115200 baud console on MiSTer UART, MIDI to an MT32-pi |
 | NVRAM / RTC | Motorola MCCS1850 with persistent 64-byte NVRAM on SD slot 6 (ROM-MAC default, auto-init save on blank `.nvr`, 1 s debounced auto-save) |
 | ADB, second display | ADB controller registers modelled (no attached ADB devices; NeXT KMS keyboard/mouse used); single display |
 
