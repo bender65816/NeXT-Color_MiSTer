@@ -249,6 +249,7 @@ ap040_fpu #(.PIPE(FPU_PIPE)) fpu (
 	.clk(clk), .nreset(nreset), .ce(1'b1),
 	.req(f_req), .op_class(f_class), .opmode(f_opm), .wb_ok(f_wbok),
 	.src_fmt(f_fmt), .src_r(f_srcr), .dst_r(f_dstr),
+	.src_r_pre(n_srcr), .dst_r_pre(n_dstr),
 	.din(f_din), .din_nice(f_dnice), .done(f_done), .accepted(f_accepted),
 	.unimp(f_unimp), .unsupp(f_unsupp),
 	.exc_req(f_excreq), .exc_vec(f_excvec), .dout(f_dout),
@@ -569,6 +570,7 @@ wire [31:0] get_w1 = get_from_fm ? f_fmrd[63:32] : f_dout[63:32];
 wire [31:0] get_w2 = get_from_fm ? (mv_rev ? f_fmrd[95:64] : f_fmrd[31:0]) : f_dout[31:0];
 
 logic [31:0] res_g;            // the result as the hold logic forms it (checked, then unused)
+logic [31:0] xaddr_g;          // exception address as the hold logic forms it (checked, then unused)
 always_comb begin
 	hold    = 1'b0;
 	res_g   = 32'd0;
@@ -577,7 +579,7 @@ always_comb begin
 	xvec    = 8'd0;
 	xfmt    = 4'd0;
 	xnext   = 1'b0;
-	xaddr   = pc;
+	xaddr_g = pc;
 	xcommit = 1'b0;
 	st_kill = sx_kill;
 	if (ex_v) begin
@@ -600,11 +602,11 @@ always_comb begin
 					// dispatched (below): DISP's outcome
 					if (f_unimp) begin
 						xvec = VEC_FLINE; xfmt = 4'd2; xnext = 1'b1;
-						xaddr = pc; xcommit = 1'b1;
+						xaddr_g = pc; xcommit = 1'b1;
 					end
 					else if (f_unsupp) begin
 						xvec = VEC_UNSUP; xfmt = 4'd3; xnext = 1'b1;
-						xaddr = 32'd0; xcommit = 1'b1;
+						xaddr_g = 32'd0; xcommit = 1'b1;
 					end
 					else if (f_excreq || fx_q) ;   // pending: the instruction completes
 					else if (!(f_accepted || f_done || f_pdone)) hold = 1'b1;
@@ -639,11 +641,11 @@ always_comb begin
 				end
 				else if (go && f_unimp) begin
 					xvec = VEC_FLINE; xfmt = 4'd2; xnext = 1'b1;
-					xaddr = eav ? eaa : pc; xcommit = 1'b1;
+					xaddr_g = eav ? eaa : pc; xcommit = 1'b1;
 				end
 				else if (go && f_unsupp) begin
 					xvec = VEC_UNSUP; xfmt = 4'd3; xnext = 1'b1;
-					xaddr = eav ? eaa : 32'd0; xcommit = 1'b1;
+					xaddr_g = eav ? eaa : 32'd0; xcommit = 1'b1;
 				end
 				else if (go && (f_excreq || fx_q)) ;   // pending: the instruction completes
 				else if (!(go && (f_accepted || f_done || f_pdone))) hold = 1'b1;
@@ -651,7 +653,7 @@ always_comb begin
 			FC_GET: res_g = (imm[1:0] == 2'd1) ? get_w1 : get_w2;
 			FC_END: begin
 				if (sx_v) begin
-					xvec = sx_vec; xfmt = sx_fmt; xnext = 1'b1; xaddr = sx_addr;
+					xvec = sx_vec; xfmt = sx_fmt; xnext = 1'b1; xaddr_g = sx_addr;
 					xcommit = 1'b1;
 				end
 			end
@@ -754,6 +756,16 @@ always_comb begin
 		default: ;
 	endcase
 end
+// exception frame address by sub-operation only (like res above): keeps
+// ex_v, safe, f_pbusy, and xvec's zero-compare off wb_exc_addr[31:0]
+always_comb begin
+	case (sub)
+		FC_CHK:  xaddr = (fuse && go && !f_unimp && f_unsupp) ? 32'd0 : pc;
+		FC_DISP: xaddr = eav ? eaa : (f_unimp ? pc : 32'd0);
+		FC_END:  xaddr = sx_addr;
+		default: xaddr = pc;
+	endcase
+end
 // synthesis translate_off
 logic [63:0] sim_get_q;
 always_ff @(posedge clk) begin
@@ -769,6 +781,10 @@ always_ff @(posedge clk) begin
 	end
 	if (nreset && ex_v && res_g != res && res_g != 32'd0) begin
 		$display("FAIL: fpif result %h, the gated one %h (sub %0d)", res, res_g, sub);
+		$finish;
+	end
+	if (nreset && ex_v && xvec != 8'd0 && xaddr_g != xaddr) begin
+		$display("FAIL: fpif xaddr %h, the gated one %h (sub %0d)", xaddr, xaddr_g, sub);
 		$finish;
 	end
 end
