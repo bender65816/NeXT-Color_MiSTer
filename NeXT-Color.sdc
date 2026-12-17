@@ -16,7 +16,7 @@ set_clock_groups -asynchronous -group [get_clocks {emu|pllv|*|divclk}]
 set_false_path -to [get_keepers {*_meta*}]
 
 # ----------------------------------------------------------------------------
-# The AP68040 on clk_cpu (52 MHz, 2 x clk_sys, same PLL, aligned edges).
+# The AP68040 on clk_cpu (56 MHz, 2 x clk_sys, same PLL, aligned edges).
 # rtl/next_ap68040.sv runs the core's bus, its transfer FSM, the store buffer
 # and the snoop presenter on clk_cpu under bclk_en, which is high only in the
 # clk_cpu cycles that end on a clk_sys edge.  Every register that talks to
@@ -59,10 +59,10 @@ if {$ntc_cpu_clk ne "" && $ntc_sys_clk ne ""} {
 # ----------------------------------------------------------------------------
 # External MiSTer SDR SDRAM (rtl/sdram.sv, phase-shifted outclk_3 -> SDRAM_CLK)
 # ----------------------------------------------------------------------------
-# outclk_3 (clk_ram_ph) lags clk_ram (outclk_1) by +2.976 ns (+90 deg = 5 VCO
+# outclk_3 (clk_ram_ph) lags clk_ram (outclk_1) by +4.762 ns (+144 deg = 8 VCO
 # half-taps @ 840 MHz) and drives SDRAM_CLK via altddio_out (datain_h=1, l=0),
-# expanding the CL=2 read capture window into FAST_INPUT_REGISTER dout[*] to
-# 8.93 ns while keeping +2.5 ns command/write setup at the SDRAM pins.
+# giving +4.76 ns command/write setup across 128 MB dual-rank nCS inverters and
+# a 7.14 ns CL=2 read capture window into FAST_INPUT_REGISTER dout[*].
 # All SDRAM_* registers are locked in dedicated I/O silicon (sys/sys.tcl
 # FAST_INPUT_REGISTER / FAST_OUTPUT_REGISTER / FAST_OUTPUT_ENABLE_REGISTER),
 # so cut un-routable external pad paths to keep Fitter effort on fabric timing.

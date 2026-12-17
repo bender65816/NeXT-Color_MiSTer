@@ -19,8 +19,10 @@ module  pll_0002(
 	// clock with aligned edges (next_ap68040 runs its bus on every other edge).
 	output wire outclk_2,
 
-	// interface 'outclk3' -- phase-shifted SDRAM pin clock (+2976 ps = +90 deg
-	// @ 84 MHz), driving SDRAM_CLK through altddio_out (datain_h=1, l=0).
+	// interface 'outclk3' -- phase-shifted SDRAM pin clock (+4762 ps = +144 deg
+	// = 8 VCO half-taps @ 84 MHz), driving SDRAM_CLK through altddio_out
+	// (datain_h=1, l=0) for balanced 2-rank nCS/cmd setup (+4.76 ns) and CL=2
+	// read capture (+7.14 ns).
 	output wire outclk_3,
 
 	// interface 'locked'
@@ -42,7 +44,7 @@ module  pll_0002(
 		.phase_shift2("0 ps"),
 		.duty_cycle2(50),
 		.output_clock_frequency3("84.000000 MHz"),
-		.phase_shift3("2976 ps"),
+		.phase_shift3("4762 ps"),
 		.duty_cycle3(50),
 		.output_clock_frequency4("0 MHz"),
 		.phase_shift4("0 ps"),
