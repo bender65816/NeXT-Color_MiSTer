@@ -49,7 +49,6 @@ task automatic bus(input bit w, input [2:0] off, input [7:0] d, output [7:0] q);
 		wdata <= {4{d}};
 		@(posedge clk);
 		stb <= 0; we <= 0;
-		@(posedge clk);
 		while (!ack) @(posedge clk);
 		q = rdata[lane*8 +: 8];
 		// the 68040 bus never strobes back to back

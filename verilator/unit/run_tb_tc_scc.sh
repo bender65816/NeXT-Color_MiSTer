@@ -20,7 +20,7 @@ verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM
 
 echo "== verilator"
 LOG="$OUT/run.log"
-verilator --binary --timing -Wno-fatal -Wno-WIDTH -Wno-INITIALDLY \
+verilator --binary --timing -j 0 -Wno-fatal -Wno-WIDTH -Wno-INITIALDLY \
 	--top-module tb_tc_scc -Mdir "$OUT/obj" -o Vtb "${RTL[@]}" "$TB" >"$OUT/build.log" 2>&1 \
 	|| { cat "$OUT/build.log"; exit 1; }
 set +e
@@ -36,7 +36,7 @@ echo "tb_tc_scc: OK"
 
 echo "== verilator (clk_sys 25 MHz)"
 LOG="$OUT/run25.log"
-verilator --binary --timing -Wno-fatal -Wno-WIDTH -Wno-INITIALDLY -GCLK_HZ=25000000 \
+verilator --binary --timing -j 0 -Wno-fatal -Wno-WIDTH -Wno-INITIALDLY -GCLK_HZ=25000000 \
 	--top-module tb_tc_scc -Mdir "$OUT/obj25" -o Vtb "${RTL[@]}" "$TB" >"$OUT/build25.log" 2>&1 \
 	|| { cat "$OUT/build25.log"; exit 1; }
 set +e
@@ -51,7 +51,7 @@ echo "tb_tc_scc (25 MHz): OK"
 
 echo "== verilator (zs driver emulation)"
 LOG="$OUT/run_zs.log"
-verilator --binary --timing -Wno-fatal -Wno-WIDTH -Wno-INITIALDLY \
+verilator --binary --timing -j 0 -Wno-fatal -Wno-WIDTH -Wno-INITIALDLY \
 	--top-module tb_tc_scc_zs -Mdir "$OUT/obj_zs" -o Vtb "${RTL[@]}" "$ROOT/verilator/unit/tb_tc_scc_zs.sv" >"$OUT/build_zs.log" 2>&1 \
 	|| { cat "$OUT/build_zs.log"; exit 1; }
 set +e
