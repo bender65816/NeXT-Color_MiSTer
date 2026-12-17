@@ -39,11 +39,32 @@ reg        nmi;
 reg  [7:0] vir;
 reg [31:0] hcfg, vcfg;
 
-reg [31:0] adb_intstatus, adb_intmask, adb_config, adb_cmd;
+reg [31:0] adb_intstatus, adb_intmask;
 reg  [7:0] adb_status;
-reg  [6:0] adb_count;
-reg [31:0] adb_data0, adb_data1;
 reg  [4:0] adb_busy_us;
+
+wire        is_adb  = (addr[15:8] == 8'h80);
+wire  [7:0] adb_off = {addr[7:2], 2'b00};
+wire        is_adb_ram = is_adb && (adb_off == 8'h18 || adb_off == 8'h30 || adb_off == 8'h38 ||
+                                    adb_off == 8'h80 || adb_off == 8'h88);
+wire  [2:0] adb_idx    = (adb_off == 8'h18) ? 3'd0 :
+                         (adb_off == 8'h30) ? 3'd1 :
+                         (adb_off == 8'h38) ? 3'd2 :
+                         (adb_off == 8'h80) ? 3'd3 : 3'd4;
+wire [31:0] adb_wval   = (adb_off == 8'h38) ? {25'd0, wdata[6:0]} : wdata;
+wire        adb_ram_we = !reset && stb && is_adb_ram && we && (be == 4'hF);
+
+(* ramstyle = "M10K, no_rw_check" *) reg [31:0] adb_ram [0:7];
+reg [31:0] adb_ram_q;
+reg  [4:0] adb_ram_v;
+reg        adb_rd_pend, adb_rd_val;
+integer    ai;
+initial for (ai = 0; ai < 8; ai = ai + 1) adb_ram[ai] = 32'd0;
+
+always @(posedge clk) begin
+	if (adb_ram_we) adb_ram[adb_idx] <= adb_wval;
+	adb_ram_q <= adb_ram[adb_idx];
+end
 
 assign hreg         = hcfg;
 assign vreg         = vcfg;
@@ -61,9 +82,6 @@ function [31:0] merge;
 	end
 endfunction
 
-wire        is_adb  = (addr[15:8] == 8'h80);
-wire  [7:0] adb_off = {addr[7:2], 2'b00};
-
 always @(posedge clk) begin
 	ack  <= 1'b0;
 	berr <= 1'b0;
@@ -76,13 +94,11 @@ always @(posedge clk) begin
 		vcfg          <= V_RESET;
 		adb_intstatus <= 32'd0;
 		adb_intmask   <= 32'd0;
-		adb_config    <= 32'd0;
 		adb_status    <= 8'd0;
-		adb_cmd       <= 32'd0;
-		adb_count     <= 7'd0;
-		adb_data0     <= 32'd0;
-		adb_data1     <= 32'd0;
 		adb_busy_us   <= 5'd0;
+		adb_ram_v     <= 5'd0;
+		adb_rd_pend   <= 1'b0;
+		adb_rd_val    <= 1'b0;
 		rdata         <= 32'd0;
 	end
 	else begin
@@ -103,6 +119,12 @@ always @(posedge clk) begin
 					adb_intstatus <= adb_intstatus | 32'h0000_0004;
 				end
 			end
+		end
+
+		if (adb_rd_pend) begin
+			adb_rd_pend <= 1'b0;
+			ack         <= 1'b1;
+			rdata       <= adb_rd_val ? adb_ram_q : 32'd0;
 		end
 
 		if (stb) begin
@@ -140,6 +162,15 @@ always @(posedge clk) begin
 			else if (we && be != 4'hF) begin
 				berr <= 1'b1;
 			end
+			else if (is_adb_ram) begin
+				if (we) begin
+					adb_ram_v[adb_idx] <= 1'b1;
+				end else begin
+					ack         <= 1'b0;
+					adb_rd_pend <= 1'b1;
+					adb_rd_val  <= adb_ram_v[adb_idx];
+				end
+			end
 			else begin
 				case (adb_off)
 				8'h00: begin
@@ -153,10 +184,6 @@ always @(posedge clk) begin
 				8'h10: begin
 					if (we) adb_intstatus <= adb_intstatus | wdata;
 					else    berr <= 1'b1;
-				end
-				8'h18: begin
-					rdata <= adb_config;
-					if (we) adb_config <= wdata;
 				end
 				8'h20: begin
 					if (!we) begin
@@ -187,22 +214,6 @@ always @(posedge clk) begin
 					end
 				end
 				8'h28: rdata <= {24'd0, adb_status};
-				8'h30: begin
-					rdata <= adb_cmd;
-					if (we) adb_cmd <= wdata;
-				end
-				8'h38: begin
-					rdata <= {25'd0, adb_count};
-					if (we) adb_count <= wdata[6:0];
-				end
-				8'h80: begin
-					rdata <= adb_data0;
-					if (we) adb_data0 <= wdata;
-				end
-				8'h88: begin
-					rdata <= adb_data1;
-					if (we) adb_data1 <= wdata;
-				end
 				default: berr <= 1'b1;
 				endcase
 			end

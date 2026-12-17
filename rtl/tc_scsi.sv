@@ -224,7 +224,7 @@ reg  [4:0] dma_buf_limit;       // next fill position, including init offset
 wire [3:0] dma_buf_head = dma_buf_limit[3:0] - dma_buf_size[3:0];   // mod 16
 reg        mode_dma;
 
-reg  [2:0] phase;                // SCSIbus.phase, read in status[2:0]
+(* syn_encoding = "user" *) reg  [2:0] phase;                // SCSIbus.phase, read in status[2:0]
 
 assign int_scsi = dma_control[5] & status[7];   // ESPCTRL_ENABLE_INT & STAT_INT
 
@@ -334,7 +334,7 @@ reg        dma_flush_active;    // current memory request is a queued FLUSH
 // to 16 bytes, four longwords, stopping at Limit.
 reg        flush_mid;           // a pump has written a word and continues
 reg  [1:0] flush_left;          // words of the pump after the current one
-reg  [1:0] dma_irq_resume;      // 1: retained DI bytes, 2: retained DO bytes
+(* syn_encoding = "user" *) reg  [1:0] dma_irq_resume;      // 1: retained DI bytes, 2: retained DO bytes
 
 //----------------------------------------------------------------------------
 // FLOPPY.  On NeXT hardware the 82077 shares this channel (Previous
@@ -364,7 +364,7 @@ reg [15:0] win_len;              // bytes 510..511 of the response block
 reg        msel;                 // the DATA OUT in flight is a CD MODE SELECT list
 localparam [1:0] FWD_IDLE = 2'd0, FWD_POSTCMD = 2'd1,
                  FWD_DO_CHK = 2'd2, FWD_FDO = 2'd3;
-reg  [1:0] fwd_ret;
+(* syn_encoding = "user" *) reg  [1:0] fwd_ret;
 
 // Streaming DATA OUT sink for FORMAT UNIT defect lists, disk MODE SELECT
 // parameter lists, VERIFY (BytChk=1) and SEND DIAGNOSTIC payloads.
@@ -406,10 +406,10 @@ reg  [3:0] cdb_n;
 reg        sel_stop, sel_dma, cdb_ti;
 reg        ti_aux_in, ti_aux_out;
 reg        ti_dma_started;
-reg  [2:0] ti_phase;
+(* syn_encoding = "user" *) reg  [2:0] ti_phase;
 reg        mi_held, msg_resume;
 reg        atn_pend;
-reg  [2:0] atn_ret_phase;
+(* syn_encoding = "user" *) reg  [2:0] atn_ret_phase;
 reg        msg_len_pending, msg_reject;
 reg  [7:0] msg_left;
 
@@ -453,7 +453,7 @@ wire [31:0] dma_wrot = (dma_ll == 2'd0) ? ch_rdata :
 localparam [1:0] DWS_FIFO = 2'd0, DWS_ENG = 2'd1,
                  DWS_STAT = 2'd2, DWS_MSG = 2'd3;
 reg        db_1_we, db_4_we;
-reg  [1:0] db_1_src;
+(* syn_encoding = "user" *) reg  [1:0] db_1_src;
 
 wire ti_out_fifo = (fifoflags != 0);
 wire [7:0] ti_out_byte = ti_out_fifo ? fifo_head : db_h0;
@@ -731,7 +731,7 @@ endtask
 // reclaims ~650+ Cyclone V ALMs in tc_scsi.
 reg        sk_fire, cdb_fire, sc_fire, disc_fire, hrst_fire;
 localparam [2:0] DLY_DEF = 3'd1, DLY_1 = 3'd2, DLY_20 = 3'd3, DLY_500 = 3'd4, DLY_SEL = 3'd5;
-reg  [2:0] dly_cmd;
+(* syn_encoding = "user" *) reg  [2:0] dly_cmd;
 localparam [1:0] SNI_ZERO = 2'd0, SNI_LBA = 2'd1,
                  SNI_CDB  = 2'd2, SNI_MAX = 2'd3;
 reg        sn_we, sn_info_we, sn_val;

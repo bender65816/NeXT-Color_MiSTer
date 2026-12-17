@@ -107,8 +107,6 @@ reg  [7:0] old_gpo, ser_cmd, ser_resp;
 reg  [3:0] ser_phase;
 reg  [2:0] boot_seq;
 reg        xfer_en;
-reg        dpi_300;
-reg [31:0] margins;
 reg        printer_en_d;
 
 reg [WT_W-1:0] word_tmr;
@@ -154,80 +152,22 @@ reg  [4:0] v_stat;
 reg  [7:0] v_statmask, v_old_gpo, v_ser_cmd, v_ser_resp;
 reg  [3:0] v_ser_phase;
 reg  [2:0] v_boot_seq;
-reg        v_xfer_en, v_dpi_300;
-reg [31:0] v_margins;
+reg        v_xfer_en;
 reg        v_lp_req;
 reg [WT_W-1:0] v_word_tmr;
 reg [UT_W-1:0] v_undr_tmr;
 
-task automatic send_to_cpu(input [31:0] d);
-	begin
-		v_lp_data = d;
-		if (v_lp_data_avail) v_lp_data_ovr = 1'b1;
-		else                 v_lp_data_avail = 1'b1;
-	end
-endtask
-
-task automatic command_out(input [7:0] c, input [31:0] d);
-	begin
-		if (v_tx_en) begin
-			case (c)
-				LP_CMD_DATA_IN: ;
-				LP_CMD_GPI,
-				LP_CMD_COPY: begin
-					v_rx_cmd = c;
-					send_to_cpu(d);
-				end
-				LP_CMD_DATA_REQ: begin
-					v_rx_cmd      = c;
-					v_dma_out_req = 1'b1;
-				end
-				LP_CMD_UNDERRUN: begin
-					v_rx_cmd       = c;
-					v_dma_out_undr = 1'b1;
-				end
-				default: ;
-			endcase
-		end
-	end
-endtask
-
-task automatic step_boot;
-	begin
-		if (v_boot_seq != 3'd0) begin
-			command_out(LP_CMD_COPY, copy_word(v_boot_seq));
-			v_boot_seq = v_boot_seq - 3'd1;
-		end
-	end
-endtask
-
-task automatic update_stat(input [4:0] new_s);
-	reg [4:0] diff;
-	begin
-		diff   = v_stat ^ new_s;
-		v_stat = new_s;
-		if (({3'b000, diff} & v_statmask) != 8'd0)
-			command_out(LP_CMD_GPI, {~ {3'b000, new_s}, 24'd0});
-	end
-endtask
-
-task automatic printer_reset_state(input keep_power);
-	begin
-		v_ser_phase = 4'd0;
-		v_old_gpo   = 8'd0;
-		v_ser_cmd   = 8'd0;
-		v_ser_resp  = 8'd0;
-		v_boot_seq  = 3'd0;
-		v_xfer_en   = 1'b0;
-		v_lp_req    = 1'b0;
-		if (!keep_power) begin
-			v_statmask = 8'd0;
-			v_stat     = 5'd0;
-		end else begin
-			v_stat     = v_stat & (GPI_PWR_RDY | GPI_RDY);
-		end
-	end
-endtask
+// Single-call-site combinational action flags (avoids 12x 32-bit/8-bit mux duplication)
+reg        prst_fire, prst_keep_pwr;
+reg        stat_upd, stat_tx_ok, stat_gpi_fire;
+reg  [4:0] stat_next, eff_stat;
+reg        boot_start, boot_step, copy_fire;
+reg  [2:0] copy_idx;
+reg        gpi_req_fire, loop_fire, dma_cmd_fire, dma_cmd_undr;
+reg        tx_clr, csr1_w1c_post, be1_boot_start;
+reg        cmd_fire;
+reg  [7:0] cmd_c;
+reg [31:0] cmd_d;
 
 task automatic handle_gpo(input [7:0] gpo);
 	reg [7:0] chg;
@@ -258,37 +198,10 @@ task automatic handle_gpo(input [7:0] gpo);
 				else                              ns = ns & ~GPI_STAT_BIT;
 			end
 		end
-		v_old_gpo = gpo;
-		update_stat(ns);
-	end
-endtask
-
-task automatic command_in(input [7:0] c, input [31:0] d);
-	begin
-		if (v_tx_en && ((v_stat & GPI_PWR_RDY) != 5'd0)) begin
-			case (c)
-				LP_CMD_RESET:    if (d == 32'hFFFF_FFFF) printer_reset_state(1'b1);
-				LP_CMD_DATA_OUT: ;
-				LP_CMD_GPO:      handle_gpo(~d[31:24]);
-				LP_CMD_GPI_MASK: v_statmask = ~d[31:24];
-				LP_CMD_GPI_REQ:  command_out(LP_CMD_GPI, {~{3'b000, v_stat}, 24'd0});
-				LP_CMD_MARGINS:  v_margins = d;
-				default: begin
-					if ((c & 8'hC7) == 8'h07) begin
-						v_dpi_300 = c[4];
-						if (c[3]) begin
-							v_xfer_en  = 1'b1;
-							v_word_tmr = {WT_W{1'b0}};
-							v_undr_tmr = UT_LOAD;
-						end else begin
-							v_xfer_en     = 1'b0;
-							v_lp_req      = 1'b0;
-							v_dma_out_req = 1'b0;
-						end
-					end
-				end
-			endcase
-		end
+		v_old_gpo  = gpo;
+		stat_upd   = 1'b1;
+		stat_tx_ok = v_tx_en;
+		stat_next  = ns;
 	end
 endtask
 
@@ -316,22 +229,42 @@ always @* begin
 	v_ser_phase     = ser_phase;
 	v_boot_seq      = boot_seq;
 	v_xfer_en       = xfer_en;
-	v_dpi_300       = dpi_300;
-	v_margins       = margins;
 	v_lp_req        = lp_req;
 	v_word_tmr      = word_tmr;
 	v_undr_tmr      = undr_tmr;
 
-	// Live OSD connect/disconnect while LP_ON is asserted
-	if (printer_en != printer_en_d && v_lp_on) begin
+	prst_fire       = 1'b0;
+	prst_keep_pwr   = 1'b0;
+	stat_upd        = 1'b0;
+	stat_tx_ok      = 1'b0;
+	stat_gpi_fire   = 1'b0;
+	stat_next       = lp_stat;
+	eff_stat        = lp_stat;
+	boot_start      = 1'b0;
+	boot_step       = 1'b0;
+	copy_fire       = 1'b0;
+	copy_idx        = boot_seq;
+	gpi_req_fire    = 1'b0;
+	loop_fire       = 1'b0;
+	dma_cmd_fire    = 1'b0;
+	dma_cmd_undr    = 1'b0;
+	tx_clr          = 1'b0;
+	csr1_w1c_post   = 1'b0;
+	be1_boot_start  = 1'b0;
+	cmd_fire        = 1'b0;
+	cmd_c           = 8'd0;
+	cmd_d           = 32'd0;
+
+	// Live OSD connect/disconnect while LP_ON is asserted (deferred 1 clock on stb)
+	if (!stb && (printer_en != printer_en_d) && v_lp_on) begin
 		if (printer_en) begin
-			update_stat(v_stat | GPI_PWR_RDY | GPI_RDY);
-			if (v_tx_en && v_statmask == 8'd0) begin
-				v_boot_seq = 3'd4;
-				step_boot;
-			end
+			stat_upd   = 1'b1;
+			stat_tx_ok = v_tx_en;
+			stat_next  = v_stat | GPI_PWR_RDY | GPI_RDY;
+			if (v_tx_en && v_statmask == 8'd0) boot_start = 1'b1;
 		end else begin
-			printer_reset_state(1'b0);
+			prst_fire     = 1'b1;
+			prst_keep_pwr = 1'b0;
 		end
 	end
 
@@ -343,19 +276,16 @@ always @* begin
 	end else if (v_xfer_en && v_tx_en) begin
 		if (v_word_tmr != {WT_W{1'b0}}) begin
 			v_word_tmr = v_word_tmr - {{(WT_W-1){1'b0}}, 1'b1};
-		end else if (!v_lp_req) begin
+		end else if (!v_lp_req && !stb && (printer_en == printer_en_d)) begin
+			dma_cmd_fire = 1'b1;
 			if (v_dma_out_en && lp_avail) begin
-				command_out(LP_CMD_DATA_REQ, 32'd0);
 				v_lp_req   = 1'b1;
 				v_undr_tmr = UT_LOAD;
+			end else if (v_undr_tmr != {UT_W{1'b0}}) begin
+				v_undr_tmr = v_undr_tmr - {{(UT_W-1){1'b0}}, 1'b1};
 			end else begin
-				command_out(LP_CMD_DATA_REQ, 32'd0);
-				if (v_undr_tmr != {UT_W{1'b0}}) begin
-					v_undr_tmr = v_undr_tmr - {{(UT_W-1){1'b0}}, 1'b1};
-				end else begin
-					command_out(LP_CMD_UNDERRUN, 32'd0);
-					v_xfer_en = 1'b0;
-				end
+				dma_cmd_undr = 1'b1;
+				v_xfer_en    = 1'b0;
 			end
 		end
 	end else begin
@@ -381,13 +311,13 @@ always @* begin
 				if (be[2]) begin // $0200F001 LP_CSR1
 					if ((wdata[23] != v_lp_on) && printer_en) begin
 						if (wdata[23]) begin
-							update_stat(v_stat | GPI_PWR_RDY | GPI_RDY);
-							if (v_tx_en && v_statmask == 8'd0) begin
-								v_boot_seq = 3'd4;
-								step_boot;
-							end
+							stat_upd   = 1'b1;
+							stat_tx_ok = v_tx_en;
+							stat_next  = v_stat | GPI_PWR_RDY | GPI_RDY;
+							if (v_tx_en && v_statmask == 8'd0) boot_start = 1'b1;
 						end else begin
-							printer_reset_state(1'b0);
+							prst_fire     = 1'b1;
+							prst_keep_pwr = 1'b0;
 						end
 					end
 					v_lp_on  = wdata[23];
@@ -395,33 +325,22 @@ always @* begin
 					if (wdata[17]) begin
 						v_lp_data_ovr   = 1'b0;
 						v_lp_data_avail = 1'b0;
+						csr1_w1c_post   = 1'b1;
 					end
 				end
+				eff_stat = prst_fire ? (prst_keep_pwr ? (v_stat & (GPI_PWR_RDY | GPI_RDY)) : 5'd0) :
+				           stat_upd  ? stat_next : v_stat;
 				if (be[1]) begin // $0200F002 LP_CSR2
 					v_tx_loop = wdata[8];
 					if (wdata[9] != v_tx_en) begin
 						v_tx_en = wdata[9];
 						if (wdata[9]) begin
-							if ((v_stat & GPI_PWR_RDY) != 5'd0) begin
-								v_boot_seq = 3'd4;
-								step_boot;
+							if ((eff_stat & GPI_PWR_RDY) != 5'd0) begin
+								boot_start     = 1'b1;
+								be1_boot_start = 1'b1;
 							end
 						end else begin
-							v_boot_seq      = 3'd0;
-							v_xfer_en       = 1'b0;
-							v_lp_req        = 1'b0;
-							v_dma_out_en    = 1'b0;
-							v_dma_out_req   = 1'b0;
-							v_dma_out_undr  = 1'b0;
-							v_dma_in_en     = 1'b0;
-							v_dma_in_req    = 1'b0;
-							v_dma_in_ovr    = 1'b0;
-							v_lp_data_avail = 1'b0;
-							v_lp_data_ovr   = 1'b0;
-							v_tx_loop       = 1'b0;
-							v_rx_cmd        = 8'd0;
-							v_tx_cmd        = 8'd0;
-							v_lp_data       = 32'd0;
+							tx_clr = 1'b1;
 						end
 					end
 				end
@@ -429,15 +348,135 @@ always @* begin
 					v_tx_cmd = wdata[7:0];
 				end
 			end else begin // $0200F004 LP_DATA write
-				if (v_tx_loop) command_out(v_tx_cmd, wdata);
-				else           command_in(v_tx_cmd, wdata);
+				if (v_tx_loop) begin
+					loop_fire = 1'b1;
+				end else if (v_tx_en && ((v_stat & GPI_PWR_RDY) != 5'd0)) begin
+					case (v_tx_cmd)
+						LP_CMD_RESET: if (wdata == 32'hFFFF_FFFF) begin
+							prst_fire     = 1'b1;
+							prst_keep_pwr = 1'b1;
+						end
+						LP_CMD_DATA_OUT,
+						LP_CMD_MARGINS: ;
+						LP_CMD_GPO:      handle_gpo(~wdata[31:24]);
+						LP_CMD_GPI_MASK: v_statmask = ~wdata[31:24];
+						LP_CMD_GPI_REQ:  gpi_req_fire = 1'b1;
+						default: begin
+							if ((v_tx_cmd & 8'hC7) == 8'h07) begin
+								if (v_tx_cmd[3]) begin
+									v_xfer_en  = 1'b1;
+									v_word_tmr = {WT_W{1'b0}};
+									v_undr_tmr = UT_LOAD;
+								end else begin
+									v_xfer_en     = 1'b0;
+									v_lp_req      = 1'b0;
+									v_dma_out_req = 1'b0;
+								end
+							end
+						end
+					endcase
+				end
 			end
 		end else begin
 			if (addr2 && (be != 4'b0000)) begin // $0200F004 LP_DATA read
 				v_lp_data_avail = 1'b0;
-				step_boot;
+				boot_step       = 1'b1;
 			end
 		end
+	end
+
+	// Single printer reset / status / boot / command_out resolution
+	if (prst_fire) begin
+		v_ser_phase = 4'd0;
+		v_old_gpo   = 8'd0;
+		v_ser_cmd   = 8'd0;
+		v_ser_resp  = 8'd0;
+		v_boot_seq  = 3'd0;
+		v_xfer_en   = 1'b0;
+		v_lp_req    = 1'b0;
+		if (!prst_keep_pwr) begin
+			v_statmask = 8'd0;
+			v_stat     = 5'd0;
+		end else begin
+			v_stat     = v_stat & (GPI_PWR_RDY | GPI_RDY);
+		end
+	end
+
+	if (stat_upd) begin
+		stat_gpi_fire = stat_tx_ok && (({3'b000, (v_stat ^ stat_next)} & v_statmask) != 8'd0);
+		v_stat        = stat_next;
+	end
+
+	if (boot_start) begin
+		copy_idx  = 3'd4;
+		copy_fire = 1'b1;
+	end else if (boot_step && (v_boot_seq != 3'd0)) begin
+		copy_idx  = v_boot_seq;
+		copy_fire = 1'b1;
+	end
+	if (copy_fire) v_boot_seq = copy_idx - 3'd1;
+
+	if (loop_fire) begin
+		cmd_fire = 1'b1;
+		cmd_c    = v_tx_cmd;
+		cmd_d    = wdata;
+	end else if (copy_fire) begin
+		cmd_fire = 1'b1;
+		cmd_c    = LP_CMD_COPY;
+		cmd_d    = copy_word(copy_idx);
+	end else if (stat_gpi_fire || gpi_req_fire) begin
+		cmd_fire = 1'b1;
+		cmd_c    = LP_CMD_GPI;
+		cmd_d    = {~{3'b000, v_stat}, 24'd0};
+	end else if (dma_cmd_fire) begin
+		cmd_fire = 1'b1;
+		cmd_c    = dma_cmd_undr ? LP_CMD_UNDERRUN : LP_CMD_DATA_REQ;
+		if (dma_cmd_undr) v_dma_out_req = 1'b1;
+	end
+
+	if (cmd_fire && v_tx_en) begin
+		case (cmd_c)
+			LP_CMD_DATA_IN: ;
+			LP_CMD_GPI,
+			LP_CMD_COPY: begin
+				v_rx_cmd  = cmd_c;
+				v_lp_data = cmd_d;
+				if (v_lp_data_avail) v_lp_data_ovr   = 1'b1;
+				else                 v_lp_data_avail = 1'b1;
+			end
+			LP_CMD_DATA_REQ: begin
+				v_rx_cmd      = cmd_c;
+				v_dma_out_req = 1'b1;
+			end
+			LP_CMD_UNDERRUN: begin
+				v_rx_cmd       = cmd_c;
+				v_dma_out_undr = 1'b1;
+			end
+			default: ;
+		endcase
+	end
+
+	if (csr1_w1c_post && !be1_boot_start) begin
+		v_lp_data_ovr   = 1'b0;
+		v_lp_data_avail = 1'b0;
+	end
+
+	if (tx_clr) begin
+		v_boot_seq      = 3'd0;
+		v_xfer_en       = 1'b0;
+		v_lp_req        = 1'b0;
+		v_dma_out_en    = 1'b0;
+		v_dma_out_req   = 1'b0;
+		v_dma_out_undr  = 1'b0;
+		v_dma_in_en     = 1'b0;
+		v_dma_in_req    = 1'b0;
+		v_dma_in_ovr    = 1'b0;
+		v_lp_data_avail = 1'b0;
+		v_lp_data_ovr   = 1'b0;
+		v_tx_loop       = 1'b0;
+		v_rx_cmd        = 8'd0;
+		v_tx_cmd        = 8'd0;
+		v_lp_data       = 32'd0;
 	end
 end
 
@@ -471,8 +510,6 @@ always @(posedge clk) begin
 		ser_phase     <= 4'd0;
 		boot_seq      <= 3'd0;
 		xfer_en       <= 1'b0;
-		dpi_300       <= 1'b0;
-		margins       <= 32'd0;
 		printer_en_d  <= printer_en;
 		lp_req        <= 1'b0;
 		word_tmr      <= {WT_W{1'b0}};
@@ -501,9 +538,7 @@ always @(posedge clk) begin
 		ser_phase     <= v_ser_phase;
 		boot_seq      <= v_boot_seq;
 		xfer_en       <= v_xfer_en;
-		dpi_300       <= v_dpi_300;
-		margins       <= v_margins;
-		printer_en_d  <= printer_en;
+		if (!stb) printer_en_d <= printer_en;
 		lp_req        <= v_lp_req;
 		word_tmr      <= v_word_tmr;
 		undr_tmr      <= v_undr_tmr;
