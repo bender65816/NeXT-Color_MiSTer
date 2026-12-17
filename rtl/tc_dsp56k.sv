@@ -101,9 +101,10 @@ wire [23:0] boot_data;
 wire        perx_rd, perx_wr, pery_rd, pery_wr;
 wire  [5:0] perx_addr, pery_addr;
 wire [23:0] perx_wdata, perx_rdata, pery_wdata, pery_rdata;
-wire        soft_reset, hc_ack;
+wire        soft_reset, hc_ack, sci_tmr_ack;
 wire        int_host_rcv, int_host_trx, int_host_cmd;
 wire        int_ssi_rcv, int_ssi_rcv_ex, int_ssi_trx, int_ssi_trx_ex;
+wire        int_sci_trx, int_sci_tmr;
 wire        msk_host_rcv, msk_host_trx, msk_host_cmd, msk_ssi_rcv, msk_ssi_trx;
 wire [23:0] ipr;
 wire  [4:0] hc_vector;
@@ -125,9 +126,10 @@ dsp56k_core u_core (
 	.int_host_rcv(int_host_rcv), .int_host_trx(int_host_trx), .int_host_cmd(int_host_cmd),
 	.int_ssi_rcv(int_ssi_rcv), .int_ssi_rcv_ex(int_ssi_rcv_ex),
 	.int_ssi_trx(int_ssi_trx), .int_ssi_trx_ex(int_ssi_trx_ex),
+	.int_sci_trx(int_sci_trx), .int_sci_tmr(int_sci_tmr),
 	.msk_host_rcv(msk_host_rcv), .msk_host_trx(msk_host_trx), .msk_host_cmd(msk_host_cmd),
 	.msk_ssi_rcv(msk_ssi_rcv), .msk_ssi_trx(msk_ssi_trx),
-	.ipr(ipr), .hc_vector(hc_vector), .hc_ack(hc_ack),
+	.ipr(ipr), .hc_vector(hc_vector), .hc_ack(hc_ack), .sci_tmr_ack(sci_tmr_ack),
 	.retire(retire));
 
 wire [31:0] bus_dout;
@@ -247,10 +249,11 @@ next_dsp_periph #(.ENABLE_SSI(1)) u_periph (
 	.perx_wdata(perx_wdata), .perx_rdata(perx_rdata),
 	.pery_rd(pery_rd), .pery_wr(pery_wr), .pery_addr(pery_addr),
 	.pery_wdata(pery_wdata), .pery_rdata(pery_rdata),
-	.soft_reset(soft_reset), .hc_ack(hc_ack),
+	.soft_reset(soft_reset), .hc_ack(hc_ack), .sci_tmr_ack(sci_tmr_ack),
 	.int_host_rcv(int_host_rcv), .int_host_trx(int_host_trx), .int_host_cmd(int_host_cmd),
 	.int_ssi_rcv(int_ssi_rcv), .int_ssi_rcv_ex(int_ssi_rcv_ex),
 	.int_ssi_trx(int_ssi_trx), .int_ssi_trx_ex(int_ssi_trx_ex),
+	.int_sci_trx(int_sci_trx), .int_sci_tmr(int_sci_tmr),
 	.msk_host_rcv(msk_host_rcv), .msk_host_trx(msk_host_trx), .msk_host_cmd(msk_host_cmd),
 	.msk_ssi_rcv(msk_ssi_rcv), .msk_ssi_trx(msk_ssi_trx),
 	.ipr_out(ipr), .hc_vector(hc_vector),
@@ -295,8 +298,10 @@ always @(posedge clk) begin
 		dma_ctr <= 3'd0; dma_addr_q <= 3'd0;
 	end
 	else begin
-		if (dd_req && dd_ack)
+		if (dd_req && (dd_ack || !dd_avail)) begin
 			dd_req <= 1'b0;
+			if (!dd_ack) dma_ctr <= 3'd0;
+		end
 		else if (dma_go) begin
 			dd_req     <= 1'b1;
 			dd_we      <= !dma_tx;

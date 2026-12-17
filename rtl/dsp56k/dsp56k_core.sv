@@ -45,6 +45,13 @@
 //   - Bit-reverse (M=0) address update with a modifier of 0: the register is
 //     left unchanged (reverse-carry add of 0).  Hatari sets bit 16 of the
 //     register (an impossible 17-bit value).
+//   - Undefined opcodes and illegal parallel ALU opcodes trap to P:$003E
+//     (ILLEGAL) without side effects instead of Hatari's 100-cycle self-loop.
+//   - RTI and ORI mask SR with 16'hAF7F (unimplemented SR bits 14, 12, 7 are 0).
+//   - MOVEC SSH,SSH and MOVEC SSH,SP do not pop SP before writing SSH/SP.
+//   - A 2-word instruction in slot 2 of a fast interrupt vector returns to the
+//     interrupted PC, and Mode 1 (OMR[1:0]==1) executes the 32-word Bootstrap
+//     P ROM after the 2-instruction OMR pipeline delay.
 // Everything else, including Hatari's emulation-specific behaviour (the
 // interrupt pipeline model, AGU delay slot, register read side effects,
 // flags), is reproduced exactly and checked by the differential testbench.
@@ -104,6 +111,8 @@ module dsp56k_core (
     input             int_ssi_rcv_ex, // status bit 7 (ROE -> P:$000E)
     input             int_ssi_trx,    // status bit 8 (TDE)
     input             int_ssi_trx_ex, // status bit 9 (TUE -> P:$0012)
+    input             int_sci_trx,    // SCI TX Data (SCR.TIE -> P:$0018)
+    input             int_sci_tmr,    // SCI Timer (SCR.TMIE & timer -> P:$001C)
     input             msk_host_rcv,   // HCR.HRIE
     input             msk_host_trx,   // HCR.HTIE
     input             msk_host_cmd,   // HCR.HCIE
@@ -112,6 +121,7 @@ module dsp56k_core (
     input      [23:0] ipr,            // X:$FFFF
     input       [4:0] hc_vector,      // CVR & $1F
     output            hc_ack,         // host command accepted: clear HCP, HC
+    output            sci_tmr_ack,    // SCI timer interrupt accepted: clear pending
 
     // instruction boundary (testbench / debug)
     output reg        retire /*verilator public_flat_rw*/ // last clock of an instruction
@@ -135,7 +145,7 @@ module dsp56k_core (
                      PK_L = 4'd4, PK_XY = 4'd5, PK_XYXY = 4'd6, PK_0 = 4'd7, PK_1 = 4'd8;
 
     localparam [2:0] RG_INT = 3'd0, RG_ROM = 3'd1, RG_EXT = 3'd2, RG_PER = 3'd3,
-                     RG_IGN = 3'd4, RG_PINT = 3'd5;
+                     RG_IGN = 3'd4, RG_PINT = 3'd5, RG_PROM = 3'd6;
 
     localparam [2:0] ST_IDLE = 3'd0, ST_FETCH = 3'd1, ST_EXEC = 3'd2, ST_WAIT = 3'd3,
                      ST_STOP = 3'd4;
@@ -183,7 +193,9 @@ module dsp56k_core (
     reg  [6:0] cyc /*verilator public_flat_rw*/;
     reg  [6:0] ncyc /*verilator public_flat_rw*/;
     reg [23:0] ir_q, ew_q;
-    reg        fa_ext, fb_ext;       // fetch source of opcode / next word
+    reg        fa_ext, fb_ext, fa_rom; // fetch source of opcode / next word
+    reg  [1:0] cur_mode, mode_wait;    // effective OMR[1:0] mode after 2-insn delay
+    wire       p_boot = (cur_mode == 2'd1);
 
     // hardware stack reads (u_stk, LUT RAM): port 0 the SP entry, port 1
     // SP - 1 (ENDDO), ports 2 and 3 the DO-loop-end entries of the last clock
@@ -232,9 +244,12 @@ module dsp56k_core (
 
     reg         xrom_en, yrom_en;
     reg  [7:0]  xrom_addr, yrom_addr;
-    wire [23:0] xrom_q, yrom_q;
+    wire [23:0] prom_q_a, prom_q_b, xrom_q, yrom_q;
     dsp56k_rom u_rom (
-        .clk(clk), .x_en(xrom_en), .x_addr(xrom_addr), .x_q(xrom_q),
+        .clk(clk),
+        .p_addr_a(pint_addr_a[4:0]), .p_q_a(prom_q_a),
+        .p_addr_b(pint_addr_b[4:0]), .p_q_b(prom_q_b),
+        .x_en(xrom_en), .x_addr(xrom_addr), .x_q(xrom_q),
         .y_en(yrom_en), .y_addr(yrom_addr), .y_q(yrom_q));
 
     // ------------------------------------------------------------------
@@ -242,8 +257,8 @@ module dsp56k_core (
     // ------------------------------------------------------------------
     wire        e1 = (state == ST_EXEC) && (cyc == 7'd0);
     wire        el = (state == ST_EXEC) && (cyc == ncyc - 7'd1);
-    wire [23:0] ir1 = fa_ext ? ext_qa : pint_q_a;     // fetched opcode (E1 only)
-    wire [23:0] ew1 = fb_ext ? ext_qb : pint_q_b;     // fetched next word (E1 only)
+    wire [23:0] ir1 = fa_rom ? prom_q_a : (fa_ext ? ext_qa : pint_q_a); // fetched opcode (E1 only)
+    wire [23:0] ew1 = fa_rom ? prom_q_b : (fb_ext ? ext_qb : pint_q_b); // fetched next word (E1 only)
 
     // E1 decoder (fetched opcode)
     wire [6:0] d1_cls;  wire [3:0] d1_pk;  wire d1_ispm, d1_alu_und;
@@ -397,7 +412,7 @@ module dsp56k_core (
     wire [32:0] agu1 = calc_ea(d1_ea1_mode, rr_p0, r1_s, upd1, ew1[15:0]);
     wire [15:0] agu1_addr = agu1[15:0];
     assign      agu1_newr = agu1[31:16];
-    assign      agu1_commit = agu1[32] && d1_ea1_used && (d1_cls != C_LUA);
+    assign      agu1_commit = agu1[32] && d1_ea1_used && !d1_alu_und && (d1_cls != C_LUA);
     // address for an access issued in E1 (modes 0-4 use Rn, mode 6 the next
     // word); modes 5 and 7 are issued one clock later from agu1_addr
     wire [15:0] agu1_fast = (d1_ea1_mode == 3'd6) ? ew1[15:0] : r1_s;
@@ -500,10 +515,10 @@ module dsp56k_core (
         a2_en = 1'b0; a2_we = 1'b0; a2_ao = 16'd0;
         aw_en = 1'b0; aw_sp = 2'd0; aw_ao = 16'd0;
         a1_agu = 1'b0; aw_agu = 1'b0;
-        lhit = 1'b0; ew_rd = d1_ea_m6 | d1_jb | d1_do;
+        lhit = 1'b0; ew_rd = (!d1_alu_und & d1_ea_m6) | d1_jb | d1_do;
         t1 = 25'd0; t2 = 25'd0;
         if (d1_ispm) begin
-            case (d1_pk)
+            if (!d1_alu_und) case (d1_pk)
                 PK_RR: lhit = sval_l;
                 PK_XY: begin
                     a1_en = !(ir1[15] && d1_ea_imm);
@@ -623,8 +638,8 @@ module dsp56k_core (
         else if (ad[15:9] == 7'h00 && dev) xy_region = we ? RG_IGN : RG_ROM;
         else xy_region = RG_EXT;
     endfunction
-    function automatic [2:0] region(input [1:0] spc, input [15:0] ad, input we, input dev);
-        if (spc == 2'd2) region = (ad[15:9] == 7'h00) ? RG_PINT : RG_EXT;
+    function automatic [2:0] region(input [1:0] spc, input [15:0] ad, input we, input dev, input pboot);
+        if (spc == 2'd2) region = (!we && pboot) ? RG_PROM : ((ad[15:9] == 7'h00) ? RG_PINT : RG_EXT);
         else region = xy_region(ad, we, dev);
     endfunction
     // NeXT external DSP SRAM address mapping (HS 11, Previous dsp.c):
@@ -651,15 +666,15 @@ module dsp56k_core (
     wire [15:0] a1_ad = a1_agu ? agu1_addr : a1_ao;
     wire [15:0] a2_ad = a2_l ? a1_ad : (d1_ispm && d1_pk == PK_XYXY) ? agu2_addr : a2_ao;
     wire [15:0] aw_ad = aw_agu ? agu1_addr : (d1_bitea ? agu1_addr : aw_ao);
-    wire [2:0]  r1_c = region(a1_sp, a1_ad, a1_we, de);
+    wire [2:0]  r1_c = region(a1_sp, a1_ad, a1_we, de, p_boot);
     wire [15:0] a1_ad_now = a1_agu ? agu1_fast : a1_ao;      // E1 issue (modes 0-4, 6)
-    wire [2:0]  r1_now = region(a1_sp, a1_ad_now, a1_we, de);
+    wire [2:0]  r1_now = region(a1_sp, a1_ad_now, a1_we, de, p_boot);
     wire [15:0] a2_ad_now = (d1_pk == PK_L) ? a1_ad_now : r2_s;  // L: same address; XY: modes 0-4
-    wire [2:0]  r2_now = region(2'd1, a2_ad_now, a2_we, de);
-    wire [2:0] r2_c = region(2'd1, a2_ad, a2_we, de);
-    wire [2:0] rw_c1 = region(aw_sp, aw_ad, 1'b1, de);
+    wire [2:0]  r2_now = region(2'd1, a2_ad_now, a2_we, de, p_boot);
+    wire [2:0] r2_c = region(2'd1, a2_ad, a2_we, de, p_boot);
+    wire [2:0] rw_c1 = region(aw_sp, aw_ad, 1'b1, de, p_boot);
     wire [15:0] aw_ad_now = (aw_agu | d1_bitea) ? agu1_fast : aw_ao;
-    wire [2:0] rw_now = region(aw_sp, aw_ad_now, 1'b1, de);
+    wire [2:0] rw_now = region(aw_sp, aw_ad_now, 1'b1, de, p_boot);
 
     // external access penalty: 2 cycles per external space beyond the first
     function automatic [6:0] ext_pen(input ep, input ex, input ey);
@@ -690,29 +705,27 @@ module dsp56k_core (
             C_JSR_IMM, C_JSR_EA, C_LUA, C_MOVEP_0, C_MOVEP_23: c = c + 7'd2;
             C_MOVEM_AA, C_MOVEM_EA, C_MOVEP_1: c = c + 7'd4;
             C_REP_AA, C_REP_EA, C_REP_IMM, C_REP_REG: c = c + 7'd2;
-            C_UNDEFINED: c = c + 7'd100;
+            C_UNDEFINED: ;
             C_OPCODE8H_0: begin
                 case (ir1)
                     24'h000004, 24'h00000c, 24'h000084: c = c + 7'd2;   // rti rts reset
                     24'h000006: c = c + 7'd6;                            // swi
-                    24'h000000, 24'h000005, 24'h000086, 24'h000087, 24'h00008c: ;
-                    default: c = c + 7'd100;                             // undefined
+                    default: ;                                           // nop/illegal/wait/stop/enddo/undef
                 endcase
             end
             default: ;
         endcase
-        if (d1_alu_und) c = c + 7'd100;
-        if (d1_ea_xtra) c = c + 7'd2;
+        if (!d1_alu_und && d1_ea_xtra) c = c + 7'd2;
         cyc_base = c;
         // external memory accesses (fetch of the opcode / next word, data)
-        ext_p0 = (pc[15:9] != 7'd0) || (ew_rd && ((pc + 16'd1) >> 9) != 16'd0);
+        ext_p0 = !p_boot && ((pc[15:9] != 7'd0) || (ew_rd && ((pc + 16'd1) >> 9) != 16'd0));
         ext_p = ext_p0; ext_x = 1'b0; ext_y = 1'b0;
         if (a1_en && r1_now == RG_EXT)
             case (a1_sp) 2'd0: ext_x = 1'b1; 2'd1: ext_y = 1'b1; default: ext_p = 1'b1; endcase
         if (a2_en && r2_now == RG_EXT) ext_y = 1'b1;
         if (aw_en && rw_now == RG_EXT)
             case (aw_sp) 2'd0: ext_x = 1'b1; 2'd1: ext_y = 1'b1; default: ext_p = 1'b1; endcase
-        cyc_total = d1_acc_delay ? c : (c + ext_pen(ext_p, ext_x, ext_y));
+        cyc_total = (!d1_alu_und && d1_acc_delay) ? c : (c + ext_pen(ext_p, ext_x, ext_y));
     end
 
     // ------------------------------------------------------------------
@@ -736,7 +749,7 @@ module dsp56k_core (
     wire       dx_p = ext_p0_q || (q_a1_en && q_r1 == RG_EXT && q_a1_sp == 2'd2) || (q_aw_en && q_rw == RG_EXT && q_aw_sp == 2'd2);
     assign     cyc_total_dly = cyc_base_q + ext_pen(dx_p, dx_x, dx_y);
 
-    wire        iss_now   = e1 && !d1_acc_delay;
+    wire        iss_now   = e1 && !(!d1_alu_und && d1_acc_delay);
     wire        iss_dly   = (state == ST_EXEC) && !e1 && delay_q && cyc == 7'd1;
     wire        t_iss     = iss_now || iss_dly;
     wire [15:0] dly_pp_ad = {10'h3ff, ir_q[5:0]};
@@ -814,6 +827,7 @@ module dsp56k_core (
             RG_ROM:  rd1_c = (a1_sp_q == 2'd1) ? yrom_q : xrom_q;
             RG_PER:  rd1_c = (a1_sp_q == 2'd1) ? pery_rdata : perx_rdata;
             RG_PINT: rd1_c = pint_q_a;
+            RG_PROM: rd1_c = prom_q_a;
             RG_EXT:  rd1_c = (a1_sp_q == 2'd1) ? ext_qb : ext_qa;
             default: rd1_c = 24'd0;
         endcase
@@ -854,7 +868,7 @@ module dsp56k_core (
     wire  [8:0] vec_ad = {3'd0, int_vec, int_cnt != 3'd4};
     // (P-space data writes belong to instructions of 6 or more cycles and never
     // coincide with this read, so no write forwarding is needed)
-    wire [23:0] vec_word = pint_q_b;
+    wire [23:0] vec_word = p_boot ? prom_q_b : pint_q_b;
 
     // ------------------------------------------------------------------
     // data ALU
@@ -982,14 +996,16 @@ module dsp56k_core (
     reg  [5:0] n_agu_reg;
     reg [15:0] n_agu_val;
     reg        n_st_trace, n_st_swi, n_st_illegal, n_st_stkerr;
-    reg        n_hc_ack, n_wait, n_stop;
+    reg        n_hc_ack, n_sci_tmr_ack, n_wait, n_stop;
     reg        n_irqb_take;
+    reg  [1:0] n_cur_mode, n_mode_wait;
     // stack entry writes of this instruction, applied in the order a, b, c
     reg        wa_h, wa_l, wb_h, wc_h;
     reg  [3:0] wa_i, wb_i, wc_i;
     reg [15:0] wa_hv, wa_lv, wb_hv, wb_lv, wc_hv, wc_lv;
 
-    assign hc_ack = el && n_hc_ack;
+    assign hc_ack      = el && n_hc_ack;
+    assign sci_tmr_ack = el && n_sci_tmr_ack;
 
     wire [15:0] pc_p1 = pc + 16'd1;
     wire [15:0] pc_p2 = pc + 16'd2;
@@ -1028,18 +1044,23 @@ module dsp56k_core (
         reg  [5:0] nr;
         reg  [4:0] vec;
         reg  [1:0] ipl, lvl;
-        reg        hst_on, ssi_on, irqb_on, p_hc, p_hr, p_ht, p_sr, p_st;
+        reg        hst_on, ssi_on, sci_on, irqb_on, p_hc, p_hr, p_ht, p_sr, p_st;
         reg  [3:0] ki;
 
         n_x0 = x0; n_x1 = x1; n_y0 = y0; n_y1 = y1;
         n_a0 = a0; n_a1 = a1; n_a2 = a2; n_b0 = b0; n_b1 = b1; n_b2 = b2;
         el_rr_we = 1'b0; el_nn_we = 1'b0; el_mm_we = 1'b0;
         n_sr = sr_l; n_omr = omr; n_sp = sp; n_la = la; n_lc = lc; n_lcsave = lcsave;
+        n_cur_mode = cur_mode; n_mode_wait = mode_wait;
+        if (mode_wait != 2'd0) begin
+            if (mode_wait == 2'd1) n_cur_mode = omr[1:0];
+            n_mode_wait = mode_wait - 2'd1;
+        end
         n_loop_rep = loop_rep; n_pc_on_rep = pc_on_rep;
         n_int_state = int_state; n_int_cnt = int_cnt; n_int_vec = int_vec;
         n_int_save_pc = int_save_pc; n_int_ipl = int_ipl;
         n_st_trace = st_trace; n_st_swi = st_swi; n_st_illegal = st_illegal; n_st_stkerr = st_stkerr;
-        n_hc_ack = 1'b0; n_wait = 1'b0; n_stop = 1'b0; n_irqb_take = 1'b0;
+        n_hc_ack = 1'b0; n_sci_tmr_ack = 1'b0; n_wait = 1'b0; n_stop = 1'b0; n_irqb_take = 1'b0;
         n_agu_reg = 6'd0; n_agu_val = agu_val;
         wa_h = 1'b0; wa_l = 1'b0; wb_h = 1'b0; wc_h = 1'b0;
         wa_i = 4'd0; wb_i = 4'd0; wc_i = 4'd0;
@@ -1051,23 +1072,25 @@ module dsp56k_core (
         bv = 32'd0; bm = 32'd0; rdv = 32'd0; v24 = 24'd0; xy0 = 24'd0;
         d56 = 56'd0; s56 = 56'd0; r56 = 56'd0;
         nr = 6'd0; vec = 5'd0; ipl = 2'd0; lvl = 2'd0;
-        hst_on = 1'b0; ssi_on = 1'b0; irqb_on = 1'b0; p_hc = 1'b0; p_hr = 1'b0; p_ht = 1'b0; p_sr = 1'b0; p_st = 1'b0;
+        hst_on = 1'b0; ssi_on = 1'b0; sci_on = 1'b0; irqb_on = 1'b0; p_hc = 1'b0; p_hr = 1'b0; p_ht = 1'b0; p_sr = 1'b0; p_st = 1'b0;
         ki = 4'd0;
-        len = (dq_ea_m6 || dq_do) ? 16'd2 : 16'd1;
+        len = ((!dq_alu_und && dq_ea_m6) || dq_do) ? 16'd2 : 16'd1;
         n_pc = pc; n_pc1 = pc_p1;
         seq_pc = pc; seq_pc1 = pc_p1; lc_i = lc; rep_dec = 1'b0; lc_eq1 = 1'b0;
         do_hit = 1'b0; eq_f1 = 1'b0; eq_f2 = 1'b0;
 
         // ================= instruction (Hatari handler) =================
         if (dq_ispm) begin
-            // data ALU first, then the parallel move writes
-            n_sr = alu_sr;
-            if (alu_wr) begin
-                if (alu_dst_b) begin n_b2 = alu_res[55:48]; n_b1 = alu_res[47:24]; n_b0 = alu_res[23:0]; end
-                else           begin n_a2 = alu_res[55:48]; n_a1 = alu_res[47:24]; n_a0 = alu_res[23:0]; end
-            end
-            if (dq_alu_und) len = 16'd0;
-            case (dq_pk)
+            if (dq_alu_und) begin
+                n_st_illegal = 1'b1;
+            end else begin
+                // data ALU first, then the parallel move writes
+                n_sr = alu_sr;
+                if (alu_wr) begin
+                    if (alu_dst_b) begin n_b2 = alu_res[55:48]; n_b1 = alu_res[47:24]; n_b0 = alu_res[23:0]; end
+                    else           begin n_a2 = alu_res[55:48]; n_a1 = alu_res[47:24]; n_a0 = alu_res[23:0]; end
+                end
+                case (dq_pk)
                 PK_RR: begin w_en = 1'b1; w_num = {1'b0, ir_q[12:8]}; w_val = sval_q; w_agu = 1'b1; end
                 PK_IMM: begin
                     w_en = 1'b1; w_agu = 1'b1;
@@ -1130,7 +1153,8 @@ module dsp56k_core (
                     endcase
                 end
                 default: ;
-            endcase
+                endcase
+            end
         end else begin
             case (dq_cls)
                 C_OPCODE8H_0: begin
@@ -1144,20 +1168,20 @@ module dsp56k_core (
                         24'h000086: n_wait = 1'b1;                      // wait
                         24'h000087: n_stop = 1'b1;                      // stop
                         24'h00008c: npop = 2'd2;                        // enddo
-                        default: len = 16'd0;                           // undefined
+                        default: n_st_illegal = 1'b1;                   // undefined -> P:$003E
                     endcase
                 end
-                C_UNDEFINED: len = 16'd0;
+                C_UNDEFINED: n_st_illegal = 1'b1;
                 C_ANDI: case (ir_q[1:0])
                     2'd0: n_sr = n_sr & {ir_q[15:8], 8'hff};
                     2'd1: n_sr = n_sr & {8'hff, ir_q[15:8]};
-                    2'd2: n_omr = n_omr & ir_q[15:8];
+                    2'd2: begin n_omr = n_omr & ir_q[15:8]; n_mode_wait = 2'd2; end
                     default: ;
                 endcase
                 C_ORI: case (ir_q[1:0])
-                    2'd0: n_sr = n_sr | {ir_q[15:8], 8'h00};
-                    2'd1: n_sr = n_sr | {8'h00, ir_q[15:8]};
-                    2'd2: n_omr = n_omr | ir_q[15:8];
+                    2'd0: n_sr = (n_sr | {ir_q[15:8], 8'h00}) & 16'haf7f;
+                    2'd1: n_sr = (n_sr | {8'h00, ir_q[15:8]}) & 16'haf7f;
+                    2'd2: begin n_omr = n_omr | ir_q[15:8]; n_mode_wait = 2'd2; end
                     default: ;
                 endcase
                 C_DIV: begin
@@ -1228,7 +1252,11 @@ module dsp56k_core (
                     if (ir_q[15]) begin w_num = ir_q[5:0]; w_val = sval_q; end
                     else begin
                         w_num = ir_q[13:8];
-                        if (ir_q[5:0] == RG_SSH) begin npop = 2'd1; w_val = {8'd0, ssh_cur}; end
+                        if (ir_q[5:0] == RG_SSH) begin
+                            if (ir_q[13:8] != RG_SP && ir_q[13:8] != RG_SSH) npop = 2'd1;
+                            w_en  = (ir_q[13:8] != RG_SSH);
+                            w_val = {8'd0, ssh_cur};
+                        end
                         else w_val = sval_q;
                     end
                 end
@@ -1316,7 +1344,7 @@ module dsp56k_core (
             t7 = sp_pop(n_sp); n_sp = t7[5:0]; if (t7[6]) n_st_stkerr = 1'b1;
         end
         if (!dq_ispm && dq_cls == C_OPCODE8H_0) begin
-            if (ir_q == 24'h000004) begin jtgt = ssh_cur; n_sr = ssl_cur; end      // rti
+            if (ir_q == 24'h000004) begin jtgt = ssh_cur; n_sr = ssl_cur & 16'haf7f; end // rti
             if (ir_q == 24'h00000c) jtgt = ssh_cur;                                // rts
             if (ir_q == 24'h00008c) begin                                          // enddo
                 n_sr = (n_sr & 16'h007f) | (ssl_cur & 16'h8000);
@@ -1346,7 +1374,7 @@ module dsp56k_core (
                     el_mm_we = 1'b1;
                 end
                 RG_LCSAVE: n_lcsave = 24'd0;
-                RG_OMR: n_omr = w_val[7:0] & 8'hc7;
+                RG_OMR: begin n_omr = w_val[7:0] & 8'hc7; n_mode_wait = 2'd2; end
                 RG_SR:  n_sr = w_val[15:0] & 16'haf7f;
                 RG_SP: begin
                     if (n_sp[5:4] == 2'b00 && w_val[5:4] != 2'b00) begin
@@ -1479,7 +1507,7 @@ module dsp56k_core (
                         end
                     end
                     3'd2: begin
-                        if (eq_f2) begin n_pc = int_save_pc; n_pc1 = isp_p1; end
+                        if (eq_f2 || (!jt && n_pc == if_p2 + 16'd1)) begin n_pc = int_save_pc; n_pc1 = isp_p1; end
                         n_int_cnt = 3'd1;
                     end
                     3'd1: n_int_cnt = 3'd0;
@@ -1507,22 +1535,26 @@ module dsp56k_core (
                     p_st = int_ssi_trx & msk_ssi_trx;
                     hst_on = (ipr[11:10] != 2'd0) && (p_hc | p_hr | p_ht);
                     ssi_on = (ipr[13:12] != 2'd0) && (p_sr | p_st);
+                    sci_on = (ipr[15:14] != 2'd0) && (int_sci_trx | int_sci_tmr);
                     irqb_on = (ipr[4:3] != 2'd0) && st_irqb;
                     // highest level first, down to the SR interrupt mask
                     if (n_sr[9:8] <= 2'd2) begin
                         if (irqb_on && ipr[4:3] == 2'd3) begin found = 1'b1; lvl = 2'd2; end
                         else if (hst_on && ipr[11:10] == 2'd3) begin found = 1'b1; lvl = 2'd2; end
                         else if (ssi_on && ipr[13:12] == 2'd3) begin found = 1'b1; lvl = 2'd2; end
+                        else if (sci_on && ipr[15:14] == 2'd3) begin found = 1'b1; lvl = 2'd2; end
                     end
                     if (!found && n_sr[9:8] <= 2'd1) begin
                         if (irqb_on && ipr[4:3] == 2'd2) begin found = 1'b1; lvl = 2'd1; end
                         else if (hst_on && ipr[11:10] == 2'd2) begin found = 1'b1; lvl = 2'd1; end
                         else if (ssi_on && ipr[13:12] == 2'd2) begin found = 1'b1; lvl = 2'd1; end
+                        else if (sci_on && ipr[15:14] == 2'd2) begin found = 1'b1; lvl = 2'd1; end
                     end
                     if (!found && n_sr[9:8] == 2'd0) begin
                         if (irqb_on && ipr[4:3] == 2'd1) begin found = 1'b1; lvl = 2'd0; end
                         else if (hst_on && ipr[11:10] == 2'd1) begin found = 1'b1; lvl = 2'd0; end
                         else if (ssi_on && ipr[13:12] == 2'd1) begin found = 1'b1; lvl = 2'd0; end
+                        else if (sci_on && ipr[15:14] == 2'd1) begin found = 1'b1; lvl = 2'd0; end
                     end
                     if (found) begin
                         ipl = lvl + 2'd1;
@@ -1532,9 +1564,12 @@ module dsp56k_core (
                             if (p_hc) begin vec = hc_vector; n_hc_ack = 1'b1; end
                             else if (p_hr) vec = 5'd16;
                             else vec = 5'd17;
-                        end else begin
+                        end else if (ssi_on && ipr[13:12] == lvl + 2'd1) begin
                             if (p_sr) vec = int_ssi_rcv_ex ? 5'd7 : 5'd6;
                             else      vec = int_ssi_trx_ex ? 5'd9 : 5'd8;
+                        end else begin
+                            if (int_sci_trx) vec = 5'd12;       // SCI TX Data, P:$0018
+                            else begin vec = 5'd14; n_sci_tmr_ack = 1'b1; end // SCI Timer, P:$001C
                         end
                     end
                 end
@@ -1634,11 +1669,12 @@ module dsp56k_core (
     // ------------------------------------------------------------------
     wire h_pend = (int_host_cmd & msk_host_cmd) | (int_host_rcv & msk_host_rcv) | (int_host_trx & msk_host_trx);
     wire s_pend = (int_ssi_rcv & msk_ssi_rcv) | (int_ssi_trx & msk_ssi_trx);
+    wire c_pend = int_sci_trx | int_sci_tmr;
     wire wait_release = st_illegal | st_stkerr | st_trace | st_swi |
         (st_irqb && ipr[4:3] != 2'd0 && sr[9:8] < ipr[4:3]) |
-        ((sr[9:8] <= 2'd2) && (((ipr[11:10] == 2'd3) && h_pend) || ((ipr[13:12] == 2'd3) && s_pend))) ||
-        ((sr[9:8] <= 2'd1) && (((ipr[11:10] == 2'd2) && h_pend) || ((ipr[13:12] == 2'd2) && s_pend))) ||
-        ((sr[9:8] == 2'd0) && (((ipr[11:10] == 2'd1) && h_pend) || ((ipr[13:12] == 2'd1) && s_pend)));
+        ((sr[9:8] <= 2'd2) && (((ipr[11:10] == 2'd3) && h_pend) || ((ipr[13:12] == 2'd3) && s_pend) || ((ipr[15:14] == 2'd3) && c_pend))) ||
+        ((sr[9:8] <= 2'd1) && (((ipr[11:10] == 2'd2) && h_pend) || ((ipr[13:12] == 2'd2) && s_pend) || ((ipr[15:14] == 2'd2) && c_pend))) ||
+        ((sr[9:8] == 2'd0) && (((ipr[11:10] == 2'd1) && h_pend) || ((ipr[13:12] == 2'd1) && s_pend) || ((ipr[15:14] == 2'd1) && c_pend)));
 
     always @(posedge clk) begin
         per_soft_reset <= 1'b0;
@@ -1657,7 +1693,8 @@ module dsp56k_core (
             dq_jb <= 1'b0; dq_bwr <= 1'b0; dq_do <= 1'b0; dq_jb_set <= 1'b0; dq_jb_sub <= 1'b0;
             dq_bitop <= 2'd0;
             ea2_pend <= 1'b0; ea2_rn_q <= 3'd0; ea2_mode_q <= 3'd4;
-            sr <= 16'd0; omr <= 8'h02; sp <= 6'd0; la <= 16'd0; lc <= 24'd0; lcsave <= 24'd0;
+            sr <= 16'd0; omr <= 8'h02; cur_mode <= 2'd2; mode_wait <= 2'd0;
+            sp <= 6'd0; la <= 16'd0; lc <= 24'd0; lcsave <= 24'd0;
             pc <= 16'd0;
             loop_rep <= 1'b0; pc_on_rep <= 1'b0;
             int_state <= IS_NONE; int_cnt <= 3'd0; int_vec <= 5'd0; int_save_pc <= 16'hffff;
@@ -1667,26 +1704,31 @@ module dsp56k_core (
             st_irqb <= 1'b0;
             state <= ST_IDLE; cyc <= 7'd0; ncyc <= 7'd2;
             delay_q <= 1'b0; t_wr2 <= 1'b0; aw_en_q <= 1'b0;
-            fa_ext <= 1'b0; fb_ext <= 1'b0;
+            fa_ext <= 1'b0; fb_ext <= 1'b0; fa_rom <= 1'b0;
         end else begin
             case (state)
                 ST_IDLE: begin
                     if (run_start) begin
                         if (start_direct) begin                 // dsp_core_start
                             omr <= {6'd0, start_mode};
+                            cur_mode <= start_mode;
+                            mode_wait <= 2'd0;
                             pc  <= (start_mode == 2'd2) ? 16'he000 : 16'd0;
                         end else begin
 `ifdef VERILATOR
                             rr[0] <= {6'd0, boot_pos};
 `endif
                             omr <= 8'h02;
+                            cur_mode <= 2'd2;
+                            mode_wait <= 2'd0;
                         end
                     end
                     if (run) state <= ST_FETCH;
                 end
                 ST_FETCH: begin
-                    fa_ext <= pc[15:9] != 7'd0;
-                    fb_ext <= fetch_pc1[15:9] != 7'd0;
+                    fa_rom <= p_boot;
+                    fa_ext <= !p_boot && (pc[15:9] != 7'd0);
+                    fb_ext <= !p_boot && (fetch_pc1[15:9] != 7'd0);
                     state <= ST_EXEC;
                     cyc <= 7'd0;
                 end
@@ -1715,13 +1757,13 @@ module dsp56k_core (
                         dq_jb_set  <= d1_jb_set;
                         dq_jb_sub  <= d1_jb_sub;
                         dq_bitop   <= d1_bitop;
-                        ea2_pend   <= d1_ea2_used && (d1_ea2_mode != 3'd4);
+                        ea2_pend   <= d1_ea2_used && !d1_alu_und && (d1_ea2_mode != 3'd4);
                         ea2_rn_q   <= d1_ea2_rn;
                         ea2_mode_q <= d1_ea2_mode;
                         ncyc <= cyc_total;
                         cyc_base_q <= cyc_base;
                         ext_p0_q <= ext_p0;
-                        delay_q <= d1_acc_delay;
+                        delay_q <= !d1_alu_und && d1_acc_delay;
                         ea1_addr_q <= agu1_addr;
                         lua_q <= agu1_newr;      // Hatari LUA srcnew
                         lhit_q <= lhit;
@@ -1770,7 +1812,8 @@ module dsp56k_core (
                         if (wb_h) begin stk_h[wb_i] <= wb_hv; stk_l[wb_i] <= wb_lv; end
                         if (wc_h) begin stk_h[wc_i] <= wc_hv; stk_l[wc_i] <= wc_lv; end
 `endif
-                        sr <= n_sr; omr <= n_omr; sp <= n_sp; la <= n_la; lc <= n_lc; lcsave <= n_lcsave;
+                        sr <= n_sr; omr <= n_omr; cur_mode <= n_cur_mode; mode_wait <= n_mode_wait;
+                        sp <= n_sp; la <= n_la; lc <= n_lc; lcsave <= n_lcsave;
                         pc <= n_pc;
                         loop_rep <= n_loop_rep; pc_on_rep <= n_pc_on_rep;
                         int_state <= n_int_state; int_cnt <= n_int_cnt; int_vec <= n_int_vec;
@@ -1779,8 +1822,9 @@ module dsp56k_core (
                         st_trace <= n_st_trace; st_swi <= n_st_swi; st_illegal <= n_st_illegal;
                         st_stkerr <= n_st_stkerr;
                         if (n_irqb_take) st_irqb <= 1'b0;
-                        fa_ext <= n_pc[15:9] != 7'd0;
-                        fb_ext <= fetch_pc1[15:9] != 7'd0;
+                        fa_rom <= (n_cur_mode == 2'd1);
+                        fa_ext <= (n_cur_mode != 2'd1) && (n_pc[15:9] != 7'd0);
+                        fb_ext <= (n_cur_mode != 2'd1) && (fetch_pc1[15:9] != 7'd0);
                         cyc <= 7'd0;
                         delay_q <= 1'b0;
                         if (n_stop) state <= ST_STOP;
