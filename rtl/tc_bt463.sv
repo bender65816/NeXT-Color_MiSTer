@@ -167,7 +167,6 @@ always @(posedge clk) begin : host_seq
 			if (init_k == 4'hF) init_run <= 1'b0;
 			init_k <= init_k + 4'd1;
 		end
-
 		if (stb && !busy && act_be == 4'd0) begin
 			ack   <= 1'b1;
 			rdata <= 32'd0;

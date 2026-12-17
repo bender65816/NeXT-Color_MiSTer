@@ -258,8 +258,7 @@ integer sk;                      // reset scan index
 // out of range (targets 4..7 read 0).
 localparam [7:0] CD8 = {2'b00, CD_UNITS};
 
-/* verilator lint_off PROCASSINIT */
-reg  [7:0] disk_present_v = 0;
+reg  [7:0] disk_present_v;
 // The CD-ROM drive is always on the bus, with or without a medium (a
 // real drive, and Previous's SD_CD target: scsi.c SCSI_TestUnitReady).
 // NeXTSTEP probes the bus once, at boot, so a drive that only appeared
@@ -271,16 +270,25 @@ reg  [7:0] disk_present_v = 0;
 // not present, until the OSD mounts an image.  Without the eject state
 // the eject reported GOOD but the medium stayed, and NeXTSTEP kept asking
 // the user to eject it.
-reg  [7:0] ejected_v = 0;        // ejected by START STOP UNIT
+reg  [7:0] ejected_v;            // ejected by START STOP UNIT
 // the command FSM's eject/load request (one driver per register: the
 // mount block owns ejected_v, the FSM toggles eject_tog)
-reg        eject_tog = 0, eject_tog_q = 0;
-reg        eject_val = 0;
-reg  [2:0] eject_unit = 0;
-reg  [7:0] disk_ro_v = 0;
-/* verilator lint_on PROCASSINIT */
+reg        eject_tog, eject_tog_q;
+reg        eject_val;
+reg  [2:0] eject_unit;
+reg  [7:0] disk_ro_v;
 reg [31:0] img_blocks_v [0:N_UNITS-1];      // disk size in 512 byte blocks
-reg  [2:0] t_unit = 0;           // target the connected command addresses
+reg  [2:0] t_unit;               // target the connected command addresses
+initial begin
+	disk_present_v = 8'd0;
+	ejected_v      = 8'd0;
+	eject_tog      = 1'b0;
+	eject_tog_q    = 1'b0;
+	eject_val      = 1'b0;
+	eject_unit     = 3'd0;
+	disk_ro_v      = 8'd0;
+	t_unit         = 3'd0;
+end
 reg        win_act;              // a window transfer owns the CD-ROM slot
 reg        sd_abort_wait;        // wait for a still-asserted ack after reset/select
 wire [1:0] t_uidx = uidx(t_unit);
@@ -362,6 +370,8 @@ reg  [1:0] fwd_ret;
 // parameter lists, VERIFY (BytChk=1) and SEND DIAGNOSTIC payloads.
 reg        do_sink;
 reg        fmt_hdr;
+reg        fmt_ip;
+reg [15:0] fmt_dl_len;
 reg        msel_chk;
 reg        msel_ten;
 reg  [3:0] sink_idx;
@@ -728,6 +738,7 @@ reg        sn_we, sn_info_we, sn_val;
 reg  [7:0] sn_code;
 reg  [1:0] sn_info_src;
 
+/* verilator lint_off BLKSEQ */
 task automatic set_sense_noinfo;
 	input [7:0] code;
 	begin
@@ -749,7 +760,6 @@ task automatic set_sense_lba_src;
 	end
 endtask
 
-/* verilator lint_off BLKSEQ */
 task automatic esp_disconnect_reset;
 	begin
 		cmd_busy <= 0;
@@ -774,7 +784,7 @@ task automatic esp_disconnect_reset;
 		sd_read_owned <= 0;
 		win_act <= 0;
 		msel <= 0;
-		do_sink <= 0; fmt_hdr <= 0; msel_chk <= 0;
+		do_sink <= 0; fmt_hdr <= 0; fmt_ip <= 0; msel_chk <= 0;
 	end
 endtask
 
@@ -819,7 +829,7 @@ task automatic hard_reset;
 		win_act <= 0;
 		msel <= 0;
 		cd_stop_stb <= 1'b1;
-		fmt_hdr <= 0; msel_chk <= 0;
+		fmt_hdr <= 0; fmt_ip <= 0; msel_chk <= 0;
 		// ESPCTRL_RESET resets the NCR53C90 chip only, not the shared TDMA
 		// channel buffer, an active/queued ESPCTRL_FLUSH pump, or an in-flight
 		// 82077 floppy sector (exc_dispatch leaves bit 1 set across bfd RMWs).
@@ -850,14 +860,31 @@ task automatic sink_consume;
 	begin
 		hdr_len = msel_ten ? 4'd8 : 4'd4;
 		if (fmt_hdr) begin
-			if (sink_idx == 4'd2) sink_b2 <= v;
+			if (sink_idx == 4'd1) fmt_ip <= v[3];
+			if (sink_idx == 4'd2 || sink_idx == 4'd6) sink_b2 <= v;
 			if (sink_idx == 4'd3) begin
+				if (fmt_ip) begin
+					fmt_dl_len <= {sink_b2, v};
+					sink_idx <= 4'd4;
+					sink_left <= 16'd4;
+				end
+				else begin
+					fmt_hdr <= 0;
+					if ({sink_b2, v} == 16'd0) begin
+						do_sink <= 0;
+						phase <= PHASE_ST;
+					end
+					else sink_left <= {sink_b2, v};
+				end
+			end
+			else if (sink_idx == 4'd7) begin
 				fmt_hdr <= 0;
-				if ({sink_b2, v} == 16'd0) begin
+				fmt_ip <= 0;
+				if ((fmt_dl_len + {sink_b2, v}) == 16'd0) begin
 					do_sink <= 0;
 					phase <= PHASE_ST;
 				end
-				else sink_left <= {sink_b2, v};
+				else sink_left <= fmt_dl_len + {sink_b2, v};
 			end
 			else begin
 				sink_idx <= sink_idx + 1'd1;
@@ -911,7 +938,11 @@ task automatic cdb_receive;
 	input [7:0] v;
 	begin
 		case (cdb_n)
-			4'd0: cdb0 <= v;
+			4'd0: begin
+				cdb0 <= v;
+				cdb6 <= 0; cdb7 <= 0; cdb8 <= 0;
+				cdb9 <= 0; cdb10 <= 0; cdb11 <= 0;
+			end
 			4'd1: cdb1 <= v;
 			4'd2: cdb2 <= v;
 			4'd3: cdb3 <= v;
@@ -1101,7 +1132,7 @@ task automatic start_command;
 				win_act <= 0;
 				msel <= 0;
 				cd_stop_stb <= 1'b1;
-				do_sink <= 0; fmt_hdr <= 0; msel_chk <= 0;
+				do_sink <= 0; fmt_hdr <= 0; fmt_ip <= 0; msel_chk <= 0;
 				if (!configuration[6]) begin         // !CFG1_RESREPT
 					intstatus <= INTR_RST;
 					phase <= PHASE_DO;
@@ -1197,7 +1228,7 @@ task automatic start_command;
 				sd_read_owned <= 0;
 				win_act <= 0;
 				msel <= 0;
-				do_sink <= 0; fmt_hdr <= 0; msel_chk <= 0;
+				do_sink <= 0; fmt_hdr <= 0; fmt_ip <= 0; msel_chk <= 0;
 				pad_mode <= 0; pad_single <= 0;
 				seqstep <= 8'h00;
 				dma_flush_count <= 0;
@@ -1317,7 +1348,7 @@ always @(posedge clk) begin
 		win_lba <= 0; win_alloc <= 0; win_len <= 0; win_act <= 0;
 		sd_abort_wait <= 0;
 		msel <= 0; fwd_ret <= FWD_IDLE; cd_fwd_stb <= 0; cd_stop_stb <= 0;
-		do_sink <= 0; fmt_hdr <= 0; msel_chk <= 0; msel_ten <= 0;
+		do_sink <= 0; fmt_hdr <= 0; fmt_ip <= 0; fmt_dl_len <= 0; msel_chk <= 0; msel_ten <= 0;
 		sink_idx <= 0; sink_b2 <= 0; sink_left <= 0;
 		msel_bd_rem <= 0; msel_bd_idx <= 0; msel_blen_bad <= 0;
 		xst <= X_IDLE;
@@ -1398,6 +1429,9 @@ always @(posedge clk) begin
 			flp_active <= 0;
 			dma_buf_size <= 0;
 			dma_buf_limit <= 0;
+			dma_flush_count <= 0;
+			dma_flush_active <= 0;
+			flush_mid <= 0;
 			if (!cmd_busy) xst <= X_IDLE;
 		end
 		else if (flp_select && flp_pend && !flp_active && !cmd_busy &&
@@ -1759,6 +1793,8 @@ always @(posedge clk) begin
 								buf_disk <= 0;
 								do_sink <= 1;
 								fmt_hdr <= 1;
+								fmt_ip <= 0;
+								fmt_dl_len <= 0;
 								msel_chk <= 0;
 								sink_idx <= 0;
 								sink_left <= 16'd4;
@@ -1866,7 +1902,7 @@ always @(posedge clk) begin
 
 		// fetch a response block from the HPS window into the buffer
 		X_WIN_GO: begin
-			if (sd_ack) begin
+			if (sd_ack && !sd_abort_wait) begin
 				sd_rd <= 0;
 				sd_read_owned <= 1;
 				xst <= X_WIN_ACK;
@@ -1915,7 +1951,7 @@ always @(posedge clk) begin
 		end
 
 		X_CMD_GO: begin
-			if (sd_ack) begin
+			if (sd_ack && !sd_abort_wait) begin
 				sd_wr <= 0;
 				xst <= X_CMD_ACK;
 			end
@@ -1978,7 +2014,7 @@ always @(posedge clk) begin
 		end
 
 		X_SD_RD_GO: begin
-			if (sd_ack) begin
+			if (sd_ack && !sd_abort_wait) begin
 				sd_rd <= 0;
 				sd_read_owned <= 1;
 				xst <= X_SD_RD_ACK;
@@ -2017,7 +2053,7 @@ always @(posedge clk) begin
 		end
 
 		X_SD_WR_GO: begin
-			if (sd_ack) begin
+			if (sd_ack && !sd_abort_wait) begin
 				sd_wr <= 0;
 				xst <= X_SD_WR_ACK;
 			end
@@ -2519,7 +2555,7 @@ always @(posedge clk) begin
 		X_TI_OUT: begin
 			if (cpu_fifo_access || (mode_dma && gap_us != 0)) ;
 			else if (phase != ti_phase || (mode_dma && counter == 0) ||
-			         (!mode_dma && fifoflags == 0)) begin
+			         ((!mode_dma || (sel_dma && !dma_control[4])) && fifoflags == 0)) begin
 				intstatus <= sel_dma ? (INTR_BS | INTR_FC) : INTR_BS;
 				if (sel_dma) begin
 					command0 <= 0;

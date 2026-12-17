@@ -627,7 +627,7 @@ always_comb begin
 		mouse_tgl_n = ps2_mouse[24];
 		if (km_enable && mouse_polled) begin
 			kf_wdata = {1'b1, mouse16};
-			if (!st_km[6] && kf_empty) begin
+			if (!st_km[6] && (kf_empty || (!kf_wait && !kf_head[16] && !kbd_polled))) begin
 				post = 1'b1;
 				post_data = {16'h0100, mouse16};
 			end else if (!kf_full) begin
@@ -638,12 +638,11 @@ always_comb begin
 			end
 		end
 	end
-	else if (!st_km[6] && !kf_empty && !kf_wait && km_enable) begin
+	else if (!st_km[6] && !kf_empty && !kf_wait && km_enable &&
+	         (kf_head[16] ? mouse_polled : kbd_polled)) begin
 		kf_pop = 1'b1;
-		if (kf_head[16] ? mouse_polled : kbd_polled) begin
-			post = 1'b1;
-			post_data = {kf_head[16] ? 16'h0100 : 16'h1000, kf_head[15:0]};
-		end
+		post = 1'b1;
+		post_data = {kf_head[16] ? 16'h0100 : 16'h1000, kf_head[15:0]};
 	end
 
 	// kms_km_receive: magic key compare, else post the KM message

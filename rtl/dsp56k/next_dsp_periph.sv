@@ -164,6 +164,7 @@ module next_dsp_periph #(
     reg        roe_seen /*verilator public_flat_rw*/, tue_seen /*verilator public_flat_rw*/;
     // other registers with live behaviour
     reg [23:0] ipr /*verilator public_flat_rw*/;
+    reg [23:0] ssr, v_ssr;
     reg        started;                    // the start mode has been applied since the reset
     reg        pcc1, pcddr1;               // port C bit 1 control/dir (NeXT TXD interrupt)
 
@@ -237,13 +238,14 @@ module next_dsp_periph #(
             endcase
         end else begin
             case (a)
-                6'h28, 6'h29, 6'h2b, 6'h2e, 6'h31, 6'h3f: x_special = 1'b1;
+                6'h28, 6'h29, 6'h2b, 6'h2e, 6'h2f, 6'h31, 6'h3f: x_special = 1'b1;
                 default: x_special = 1'b0;
             endcase
         end
     endfunction
 
-    reg [15:0] rst_epoch = 16'd1;
+    reg [15:0] rst_epoch;
+    initial rst_epoch = 16'd1;
     reg        p_dirty;
     reg  [6:0] clr_idx;
     reg        clr_rd_q;
@@ -407,7 +409,7 @@ module next_dsp_periph #(
         v_tval = ssi_tval; v_wait_tx = wait_tx; v_wait_rx = wait_rx;
         v_tx_active = tx_active; v_roe_seen = roe_seen; v_tue_seen = tue_seen;
         v_txvalid = 1'b0; v_txframe = ssi_tx_frame;
-        v_ipr = ipr;
+        v_ipr = ipr; v_ssr = ssr;
         rdv = 24'd0; rspec = 1'b0;
 
         // ---------------- start (dsp_core_start): mode 0 / 2 run at once ----------------
@@ -476,7 +478,7 @@ module next_dsp_periph #(
                 6'h2d: rdv = {8'd0, v_crb};
                 6'h2e: rdv = {16'd0, v_ssisr};
                 6'h2f: rdv = v_rx;
-                6'h31: rdv = 24'h000003;
+                6'h31: rdv = v_ssr;
                 default: rdv = v_ipr;
             endcase
         end else begin
@@ -484,8 +486,9 @@ module next_dsp_periph #(
                 6'h28: rdv = {19'd0, v_hcr};
                 6'h29: rdv = {16'd0, v_hsr};
                 6'h2b: rdv = v_rtx;
-                6'h2e: rdv = 24'h000040;
-                6'h31: rdv = 24'h000003;
+                6'h2e: rdv = {16'd0, v_ssisr};
+                6'h2f: rdv = 24'd0;
+                6'h31: rdv = v_ssr;
                 default: rdv = v_ipr;
             endcase
         end
@@ -539,21 +542,24 @@ module next_dsp_periph #(
                     end
                     v_crb = perx_wdata[15:0];
                 end
-                6'h2e: if (ENABLE_SSI) begin           // TSR: clear TDE (+ TUE if SSISR read)
+                6'h2e: begin                           // TSR: clear TDE (+ TUE if SSISR read)
                     v_ssisr[6] = 1'b0;
-                    if (v_tue_seen) begin
+                    if (ENABLE_SSI && v_tue_seen) begin
                         v_ssisr[4] = 1'b0;
                         v_tue_seen = 1'b0;
                     end
                 end
-                6'h2f: if (ENABLE_SSI) begin           // TX: clear TDE (+ TUE if SSISR read)
+                6'h2f: begin                           // TX: clear TDE (+ TUE if SSISR read)
                     v_ssisr[6] = 1'b0;
-                    if (v_tue_seen) begin
-                        v_ssisr[4] = 1'b0;
-                        v_tue_seen = 1'b0;
+                    if (ENABLE_SSI) begin
+                        if (v_tue_seen) begin
+                            v_ssisr[4] = 1'b0;
+                            v_tue_seen = 1'b0;
+                        end
+                        v_tx = perx_wdata;
                     end
-                    v_tx = perx_wdata;
                 end
+                6'h31: v_ssr = perx_wdata;
                 6'h3f: v_ipr = perx_wdata;
                 6'h21: v_pcc1 = perx_wdata[1];         // PCC (also in the backing store)
                 6'h23: v_pcddr1 = perx_wdata[1];       // PCDDR (also in the backing store)
@@ -575,6 +581,7 @@ module next_dsp_periph #(
             v_ssisr = 8'h40;
             v_wait_tx = 1'b1; v_wait_rx = 1'b1; v_tx_active = 1'b0;
             v_roe_seen = 1'b0; v_tue_seen = 1'b0;
+            v_ssr = 24'h000003;
         end
 
         // ---------------- 68040 bus access, bytes in address order ----------------
@@ -614,12 +621,12 @@ module next_dsp_periph #(
             tx_active <= v_tx_active; roe_seen <= v_roe_seen; tue_seen <= v_tue_seen;
             ssi_tx_valid <= v_txvalid; ssi_tx_frame <= v_txframe;
         end else begin
-            cra <= 16'd0; crb <= 16'd0; ssi_tx <= 24'd0; ssi_rx <= 24'd0; ssisr <= 8'h40;
+            cra <= 16'd0; crb <= 16'd0; ssi_tx <= 24'd0; ssi_rx <= 24'd0; ssisr <= {1'b0, v_ssisr[6], 6'd0};
             ssi_tval <= 24'd0; wait_tx <= 1'b1; wait_rx <= 1'b1;
             tx_active <= 1'b0; roe_seen <= 1'b0; tue_seen <= 1'b0;
             ssi_tx_valid <= 1'b0; ssi_tx_frame <= 1'b0;
         end
-        ipr <= v_ipr;
+        ipr <= v_ipr; ssr <= v_ssr;
 
         rx_spec_q <= perx_rd && rspec;
         rx_bcr_q  <= (perx_addr == 6'h3e);
@@ -645,7 +652,7 @@ module next_dsp_periph #(
             wait_tx <= 1'b1; wait_rx <= 1'b1; tx_active <= 1'b0;
             roe_seen <= 1'b0; tue_seen <= 1'b0;
             ssi_tx_valid <= 1'b0; ssi_tx_frame <= 1'b0;
-            ipr <= 24'd0;
+            ipr <= 24'd0; ssr <= 24'd0;
             rx_spec_q <= 1'b0;
             rx_bcr_q  <= 1'b0;
             clr_rd_q  <= 1'b0;
