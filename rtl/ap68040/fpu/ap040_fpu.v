@@ -105,39 +105,19 @@ module ap040_fpu
 	                               // (registers, FPSR, condition codes) is not
 	                               // current until they complete
 	output reg        fstate_unimp,
-	output reg [15:0] fstate_cmd1,
-	output reg [15:0] fstate_cmd3,
-	output reg  [2:0] fstate_stag,
-	output reg  [2:0] fstate_dtag,
-	output reg  [2:0] fstate_flags, // {E1,E3,T}
-	output reg [95:0] fstate_fpt,
-	output reg [95:0] fstate_et,
+	output reg        fstate_busy,      // the pending frame is $41/$60 BUSY
+	input       [3:0] frame_raddr,      // FSAVE 32-bit frame word slot (0..14)
+	output     [31:0] frame_rdata,      // synchronous M10K frame word output
 	input             fsave_ack,
 	input             frestore_idle,
 	input             frestore_unimp,
-	// Pending-exception frame support (FSAVE e1 tier): the core pulses
-	// pend_capture when a released op's enabled exception is deferred;
-	// the e1-class frame is then prepared from the operand shadow so a
-	// later FSAVE emits it instead of trapping.  cur_vec is the
-	// priority vector over the live FPSR/FPCR enables;
-	// frestore_e1_pend classifies a frame being restored as a
-	// re-armable arithmetic E1 state.
 	input             pend_capture,
 	output      [7:0] cur_vec,
 	output            frestore_e1_pend,
-	// FPSP requests execution of the normalized BUSY command with CU_SAVEPC=fe.
 	input       [7:0] frestore_cusavepc,
 	input             frestore_et15, frestore_fpt15,
 	output            frestore_resume,
-	output reg  [2:0] fstate_grs,
-	output reg        fstate_wbte15,
-	output reg        fstate_busy,      // the pending frame is $41/$60 BUSY
-	output reg [95:0] fstate_wbt,       // WBTEMP: the internal intermediate
-	output reg [31:0] fstate_fpiar_c,   // FPIARCU
 	input             frestore_busy,
-	// FRESTORE loads the frame's words into the frame registers above as
-	// it reads them (MC68000PRM: the frame is loaded from the format word
-	// on through higher addresses); frestore_unimp then acts on them
 	input             frestore_we,
 	input       [3:0] frestore_wf,      // the field: see the write below
 	input      [31:0] frestore_wd,
@@ -333,6 +313,8 @@ localparam F_RESTORE_B = 5'd19; // finish FPTE15 denormalization
 localparam F_RESTORE_N = 5'd20; // normalize the prepared destination
 localparam F_CAP   = 5'd21;  // a datatype or unimplemented-instruction frame captured
 localparam F_NLZ   = 5'd22;  // the normalizer's count registered, before its shift
+localparam F_PCAP  = 5'd23;  // deferred arithmetic exception frame captured into M10K
+localparam F_REST_LD = 5'd24; // BUSY CU_SAVEPC=$fe operand load from M10K frame_ram
 
 reg  [4:0] fst;
 // unimp/unsupp decisions are made in the dispatch cycle (register
@@ -588,23 +570,26 @@ function [7:0] fp_exception_vector;
 	end
 endfunction
 
-// Command shadow is captured at dispatch (or from the restored frame).
-// Operand shadow is captured at F_EXEC/F_BIN entry, where the classified
-// source is in hand -- F_WB has already consumed the working operand.
+// Command & tag shadows stay in compact control FFs; the 80-bit operand &
+// WBTEMP payloads (sh_src, sh_dst, wb) and the 15-word FSAVE/FRESTORE frame
+// payload live in M10K block RAMs (sh_src_ram, sh_dst_wb_ram, frame_ram).
+reg [15:0] fstate_cmd1;
+reg  [2:0] fstate_stag;
+reg  [2:0] fstate_dtag;
+reg  [2:0] fstate_flags;
+reg  [2:0] fstate_grs;
+reg        fstate_wbte15;
 reg [15:0] sh_cmd;
-reg [95:0] sh_src;
 reg  [2:0] sh_stag;
-reg [95:0] sh_dst;
 reg  [2:0] sh_dtag;
-// internal intermediate for the BUSY frame's WBTEMP: captured in
-// F_ROUND at the overflow/underflow/inexact decision (rounded for
-// OVFL/INEX, unrounded for UNFL, per WinUAE fpp_get_internal[_round])
-reg        wb_s;
-reg [16:0] wb_e;
-reg [63:0] wb_m;
 reg  [2:0] wb_grs;
 reg        fstate_e1;    // the prepared/restored frame is an arithmetic
                          // E1 state, not an unimplemented instruction
+reg  [3:0] cap_step;
+reg        r_sh0_idx;
+reg        pcap_snan_st;
+reg  [1:0] pcap_fpt_mode;
+reg [15:0] rld_hi;
 
 // Collapse FMOVEM restore and arithmetic result writes into the regfile's
 //---------------------------------------------------------------------------
@@ -708,7 +693,8 @@ wire [66:0] norm_shifted =
     {norm_m, (nsel[1] ? grs : (!nsel[0] && p4_v) ? p4_g : 3'd0)} << norm_cnt;
 // one right shifter with sticky for F_SHR and the pipeline's P2 alignment
 // (P2 holds an operation only while the state machine is idle)
-wire        shr_fsm = (fst == F_SHR);
+(* preserve *) reg shr_r;
+wire        shr_fsm = shr_r;
 wire [66:0] shr_out = shr_sticky(shr_fsm ? sh_v : {p2_sm, 3'd0}, shr_fsm ? sh_cnt : p2_sh);
 // one incrementer for the roundings of the shifted value (sh_v[66:3]):
 // the integer store's at bit 0, a denormal single's or double's store
@@ -851,7 +837,7 @@ always @* begin : dsq
 	ds_rem = ds_q2 ? d2[68:0] : r2b;
 end
 
-assign pbusy = p1_v || p2_v || p3_v || p4_v || p5_v || p6_v;
+assign pbusy = p1_v || p2_v || p3_v || p4_v || p5_v || p6_v || (fst == F_PCAP);
 assign pdone = pipe_issue;
 
 // the youngest writer in flight of register r: 0 none, 1 P1-P4 (wait),
@@ -983,7 +969,7 @@ assign okv_next = okv_n;
 // resume decode stays off the dispatch, and with it the core's stall path;
 // a request then goes to the state machine)
 wire pipe_issue = (PIPE != 0) && ce && rq && (fst == F_IDLE) &&
-                  !frestore_unimp &&
+                  !pend_capture && !frestore_unimp &&
                   !fstate_unimp && !fstate_e1 && !fstate_busy && !fstate_resig &&
                   (fpcr[15:8] == 8'd0) && qs[2] && q_aok && q_bok;
 
@@ -1453,8 +1439,6 @@ assign frestore_resume = frestore_busy && frestore_cusavepc == 8'hfe &&
 // counts above 63 produce signed zero. WinUAE's unconditional esign test
 // also loses ordinary FPSP operands; do not reproduce that behavior here.
 // Reuse F_SHR for both operands instead of adding two 64-bit barrel shifters.
-wire restore_et_negative = frestore_et15 && fstate_et[94];
-wire restore_fpt_negative = frestore_fpt15 && fstate_fpt[94];
 function [6:0] restore_shift;
 	input esign;
 	input [14:0] e;
@@ -1484,87 +1468,191 @@ function [15:0] frame_cmd3;
 	end
 endfunction
 
-task capture_unimp;
-	input [15:0] cmd;
-	input [95:0] src;
-	input  [2:0] stag;
-	input [95:0] dst;
-	input  [2:0] dtag;
-	reg   [15:0] c1;
-	begin
-		c1 = frame_cmd1(cmd);
-		fstate_cmd1  <= c1;
-		fstate_cmd3  <= frame_cmd3(c1);
-		fstate_stag  <= stag;
-		fstate_dtag  <= dtag;
-		// E1/E3/T are the ARITHMETIC exception-pending bits and stay CLEAR
-		// on the unimplemented-instruction frame.  WinUAE sets them only in
-		// fpsr_check_arithmetic_exception (e1/e3 classes) and for a packed
-		// operand in fp_unimp_datatype; fp_unimp_instruction leaves the
-		// reset_fsave_data zeros in place.  This frame carries the
-		// instruction in CMDREG1B and its operand in ETEMP -- there is no
-		// pending arithmetic exception for the FPSP to complete, and
-		// claiming one sends its dispatch down the arithmetic path.
-		fstate_flags <= 3'b000; // E1=E3=T=0
+//---------------------------------------------------------------------------
+// F_ROUND combinational rounding + WBTEMP intermediate, and cold M10K stores
+// for operand/WBTEMP shadows (sh_src_ram, sh_dst_wb_ram) + FSAVE/FRESTORE
+// 15-word frame payload (frame_ram).
+//---------------------------------------------------------------------------
+reg        rnd_up, rnd_inx, rnd_ovf, rnd_unf;
+reg [64:0] rnd_mr;
+reg signed [17:0] rnd_er, rnd_emin, rnd_emax;
+reg [14:0] rnd_wb_e;
+reg [63:0] rnd_wb_m;
+always @* begin : rnd_comb
+	reg [1:0] pr;
+	pr = prec_of(r_op);
+	case (pr)
+		2'd1: begin
+			rnd_up  = round_up(a_m[40], a_m[39], (a_m[38:0] != 0) || (grs != 0), a_s);
+			rnd_inx = (a_m[39:0] != 0) || (grs != 0);
+		end
+		2'd2: begin
+			rnd_up  = round_up(a_m[11], a_m[10], (a_m[9:0] != 0) || (grs != 0), a_s);
+			rnd_inx = (a_m[10:0] != 0) || (grs != 0);
+		end
+		default: begin
+			rnd_up  = round_up(a_m[0], grs[2], grs[1:0] != 0, a_s);
+			rnd_inx = (grs != 0);
+		end
+	endcase
+	rnd_mr = rnd_up ? rd_mi : {1'b0, a_m & rd_mask};
+	rnd_er = (rnd_up && rd_mi[64]) ? (e_w + 18'sd1) : e_w;
+	if (rnd_mr[64]) rnd_mr = {2'b01, 63'd0};
+	rnd_emax = op_sgl(r_op) ? 18'sd32766 :
+	           (pr == 2'd1) ? 18'sd16510 :
+	           (pr == 2'd2) ? 18'sd17406 : 18'sd32766;
+	rnd_emin = op_sgl(r_op) ? 18'sd0 :
+	           (pr == 2'd1) ? 18'sd16257 :
+	           (pr == 2'd2) ? 18'sd15361 : 18'sd0;
+	rnd_ovf  = (rnd_up && rd_mi[64]) ? (e_w >= rnd_emax) : (e_w > rnd_emax);
+	rnd_unf  = (e_w < rnd_emin);
+	rnd_wb_e = (rnd_unf || !arith5(r_op)) ? e_w[14:0] : rnd_er[14:0];
+	rnd_wb_m = (rnd_unf || !arith5(r_op)) ? a_m :
+	           ((rnd_mr[63:0] & rd_mask) | ({24'd0, rnd_up ? (a_m[39:0] + 40'd1) : a_m[39:0]} & ~rd_mask));
+end
 
-		fstate_fpt   <= dst;
-		fstate_et    <= src;
-		fstate_e1    <= 0;
-		fstate_grs   <= 0;
-		fstate_wbte15 <= 0;
-		fstate_busy  <= 0;
-		fstate_unimp <= 1;
-		fstate_resig <= 0;   // our own trap: the next FP instruction runs
-		fpu_used     <= 1;
-		unimp        <= 1;
-	end
-endtask
+wire disp_norm_go = (fst == F_IDLE) && !pend_capture && !(frestore_unimp && frestore_resume) &&
+                    !pipe_issue && rq && !pbusy && !(fstate_unimp && !fstate_e1 && fstate_resig);
 
-// A datatype fault (vector 55) must leave a BUSY frame the FPSP can
-// parse.  Previously the fault was raised with no capture at all, so a
-// handler's FSAVE saw the IDLE frame ($4100 -- measured) and had no
-// CMDREG, ETEMP, tags or FPIARCU to emulate the operand from.
-//
-// WinUAE fp_unimp_datatype's 68040 recipe: fpu_exp_state = 2 (BUSY),
-// cmdreg1b = the command word (FSQRT 4->5, which frame_cmd1 does),
-// fpiarcu = fpiar, E1 set for a packed operand, and for OPCLASS 011 the
-// T bit with the register value in BOTH ETEMP and FPTEMP.  For opclass
-// 000/010 the source goes to ETEMP with its tag, and a dyadic operation
-// also carries the destination in FPTEMP.
-task capture_datatype;
-	input [15:0] cmd;
-	input [95:0] src;
-	input  [2:0] stag;
-	input [95:0] dst;
-	input  [2:0] dtag;
-	input        t_flag;    // OPCLASS 011 register store
-	input        e1_flag;   // packed operand
-	reg   [15:0] c1;
-	begin
-		c1 = frame_cmd1(cmd);
-		fstate_cmd1  <= c1;
-		fstate_cmd3  <= frame_cmd3(c1);
-		fstate_stag  <= stag;
-		fstate_dtag  <= dtag;
-		fstate_flags <= {e1_flag, 1'b0, t_flag};   // {E1,E3,T}
-		fstate_fpt   <= dst;
-		fstate_et    <= src;
-		fstate_grs   <= 0;
-		fstate_wbte15 <= 0;
-		fstate_wbt   <= 0;
-		// Stores can dispatch on the same edge as the FPIAR side-port
-		// update.  Capture this instruction, not the previous FPIAR value.
-		fstate_fpiar_c <= ia_we ? ia_wdata : fpiar;
-		fstate_busy  <= 1;
-		fstate_e1    <= e1_flag;
-		// fstate_unimp marks "a frame is prepared", so FSAVE extracts it
-		// instead of reporting IDLE; fstate_busy selects the $41/$60
-		// format.  Both are needed, exactly as the e3 arm above does.
-		fstate_unimp <= 1;
-		fstate_resig <= 0;   // our own trap: the next FP instruction runs
-		fpu_used     <= 1;
+reg        sh0_we, sh0_waddr, sh0_raddr;
+reg [79:0] sh0_wdata;
+wire [79:0] sh0_q;
+
+reg        sh1_we, sh1_waddr, sh1_raddr;
+reg [79:0] sh1_wdata;
+wire [79:0] sh1_q;
+
+always @* begin
+	sh0_we    = 1'b0;
+	sh0_waddr = r_sh0_idx;
+	sh0_wdata = {a_s, a_e[14:0], a_m};
+	sh0_raddr = r_sh0_idx;
+
+	sh1_we    = 1'b0;
+	sh1_waddr = 1'b0;
+	sh1_wdata = {b_s, b_e[14:0], sh_v[66:3]};
+	sh1_raddr = (fst == F_PCAP) ? ((cap_step <= 4'd3) ? 1'b1 : (pcap_fpt_mode == 2'd2)) : 1'b0;
+
+	case (fst)
+		F_IDLE: if (disp_norm_go) begin
+			sh0_we    = 1'b1;
+			sh0_waddr = op_class[0];
+			if (op_class == 3'b010 && src_fmt == 3'd7)      sh0_wdata = 80'd0;
+			else if (op_class == 3'b010 && src_fmt == 3'd3) sh0_wdata = {16'd0, din[63:0]};
+			else if (op_class == 3'b010)                    sh0_wdata = {din[95], din[94:80], din[63:0]};
+			else                                            sh0_wdata = {fr_src_s, fr_src_e, fr_src_m};
+
+			sh1_we    = 1'b1;
+			sh1_waddr = 1'b0;
+			if (op_class == 3'b011)                         sh1_wdata = {fr_src_s, fr_src_e, fr_src_m};
+			else if (op_class == 3'b010 && src_fmt == 3'd3) sh1_wdata = {16'd0, din[63:32], din[95:64]};
+			else                                            sh1_wdata = {fr_dst_s, fr_dst_e, fr_dst_m};
+		end
+		F_SRC: if (r_op != 7'h7F && !r_unimp) begin
+			if (r_fmt == 3'd1 && din[94:87] == 8'd0 && din[86:64] != 0) begin
+				sh0_we    = 1'b1;
+				sh0_wdata = {din[95], 15'h3F80, 1'b0, din[86:64], 40'd0};
+			end
+			else if (r_fmt == 3'd5 && din[94:84] == 11'd0 && din[83:32] != 0) begin
+				sh0_we    = 1'b1;
+				sh0_wdata = {din[95], 15'h3C00, 1'b0, din[83:32], 11'd0};
+			end
+		end
+		F_RESTORE_A: begin
+			sh0_we    = 1'b1;
+			sh0_waddr = 1'b0;
+			sh0_wdata = {a_s, a_e[14:0], sh_v[66:3]};
+		end
+		F_RESTORE_B: begin
+			sh1_we    = 1'b1;
+			sh1_waddr = 1'b0;
+			sh1_wdata = {b_s, b_e[14:0], sh_v[66:3]};
+		end
+		F_EXEC: if (!r_resume) begin
+			sh0_we    = 1'b1;
+			sh0_wdata = {a_s, a_e[14:0], a_m};
+		end
+		F_BIN: if (bin_h && !r_resume && a_t != T_NAN) begin
+			sh0_we    = 1'b1;
+			sh0_wdata = {a_s, a_e[14:0], a_m};
+		end
+		F_ROUND: begin
+			if (mv_st) begin
+				sh0_we    = 1'b1;
+				sh0_wdata = {a_s, a_e[14:0], a_m};
+			end
+			if (a_t == T_NUM) begin
+				sh1_we    = 1'b1;
+				sh1_waddr = 1'b1;
+				sh1_wdata = {a_s, rnd_wb_e, rnd_wb_m};
+			end
+		end
+		default: ;
+	endcase
+end
+
+ap040_sh_ram sh_src_ram (
+	.clk(clk), .ce(ce), .we(sh0_we), .waddr(sh0_waddr), .wdata(sh0_wdata),
+	.raddr(sh0_raddr), .rdata(sh0_q)
+);
+
+ap040_sh_ram sh_dst_wb_ram (
+	.clk(clk), .ce(ce), .we(sh1_we), .waddr(sh1_waddr), .wdata(sh1_wdata),
+	.raddr(sh1_raddr), .rdata(sh1_q)
+);
+
+reg        frm_we;
+reg  [3:0] frm_waddr;
+reg [31:0] frm_wdata;
+wire [3:0] frm_raddr = (fst == F_REST_LD) ? (4'd9 + cap_step[3:0]) : frame_raddr;
+
+always @* begin : frm_wr_comb
+	reg [3:0] sl;
+	reg       wbt_nz, fpt_nz;
+	frm_we    = 1'b0;
+	frm_waddr = frestore_wf;
+	frm_wdata = frestore_wd;
+	sl        = cap_step - 4'd1;
+	wbt_nz    = (fst == F_PCAP) && fstate_busy;
+	fpt_nz    = (pcap_fpt_mode != 2'd0);
+	if ((fst == F_CAP || fst == F_PCAP) && cap_step != 4'd0) begin
+		frm_we    = 1'b1;
+		frm_waddr = sl;
+		case (sl)
+			4'd0:  frm_wdata = wbt_nz ? {sh1_q[79:64], 16'd0} : 32'd0;
+			4'd1:  frm_wdata = wbt_nz ? sh1_q[63:32] : 32'd0;
+			4'd2:  frm_wdata = wbt_nz ? sh1_q[31:0]  : 32'd0;
+			4'd3:  frm_wdata = fpiar;
+			4'd4:  frm_wdata = {frame_cmd3(fstate_cmd1), 16'd0};
+			4'd5:  frm_wdata = {fstate_stag, 3'd0, fstate_grs, 23'd0};
+			4'd6:  frm_wdata = {fstate_cmd1, 16'd0};
+			4'd7:  frm_wdata = {fstate_dtag, 8'd0, fstate_wbte15, 20'd0};
+			4'd8:  frm_wdata = {5'd0, fstate_flags[2], fstate_flags[1], 4'd0, fstate_flags[0], 20'd0};
+			4'd9:  frm_wdata = fpt_nz ? {sh1_q[79:64], 16'd0} : 32'd0;
+			4'd10: frm_wdata = fpt_nz ? sh1_q[63:32] : 32'd0;
+			4'd11: frm_wdata = fpt_nz ? sh1_q[31:0]  : 32'd0;
+			4'd12: frm_wdata = {sh0_q[79:64], 16'd0};
+			4'd13: frm_wdata = sh0_q[63:32] | (pcap_snan_st ? 32'h4000_0000 : 32'd0);
+			default: frm_wdata = sh0_q[31:0];
+		endcase
 	end
-endtask
+	else if (frestore_we) begin
+		frm_we    = 1'b1;
+		frm_waddr = frestore_wf;
+		case (frestore_wf)
+			4'd0, 4'd4, 4'd6: frm_wdata = {frestore_wd[31:16], 16'd0};
+			4'd5: frm_wdata = {frestore_wd[31:29], 3'd0, frestore_wd[25:23], 23'd0};
+			4'd7: frm_wdata = {frestore_wd[31:29], 8'd0, frestore_wd[20], 20'd0};
+			4'd8: frm_wdata = {5'd0, frestore_wd[26], frestore_wd[25], 4'd0, frestore_wd[20], 20'd0};
+			default: frm_wdata = frestore_wd;
+		endcase
+	end
+end
+
+ap040_frame_ram frame_ram (
+	.clk(clk), .ce(ce), .we(frm_we), .waddr(frm_waddr), .wdata(frm_wdata),
+	.raddr(frm_raddr), .rdata(frame_rdata)
+);
 
 always @(posedge clk) begin
 	if (!nreset) begin
@@ -1574,16 +1662,17 @@ always @(posedge clk) begin
 		fpu_used <= 0;
 		fstate_unimp <= 0;
 		fstate_resig <= 0;
-		fstate_cmd1 <= 0; fstate_cmd3 <= 0;
+		fstate_cmd1 <= 0;
 		fstate_stag <= 0; fstate_dtag <= 0; fstate_flags <= 0;
-		fstate_fpt <= 0; fstate_et <= 0;
 		fstate_e1 <= 0; fstate_grs <= 0; fstate_wbte15 <= 0;
-		fstate_busy <= 0; fstate_wbt <= 0; fstate_fpiar_c <= 0;
-		sh_cmd <= 0; sh_src <= 0; sh_stag <= 0;
+		fstate_busy <= 0;
+		sh_cmd <= 0; sh_stag <= 0;
 		cap_cmd <= 0; cap_unimp <= 0; cap_t <= 0; cap_e1 <= 0; cap_pk <= 0;
 		nlz_q <= 0; nz_ret <= F_NORM;
-		sh_dst <= 0; sh_dtag <= 0;
-		wb_s <= 0; wb_e <= 0; wb_m <= 0; wb_grs <= 0;
+		sh_dtag <= 0;
+		wb_grs <= 0;
+		cap_step <= 4'd0; r_sh0_idx <= 1'b0;
+		pcap_snan_st <= 1'b0; pcap_fpt_mode <= 2'd0; rld_hi <= 16'd0;
 		dout <= 0;
 		r_fmt <= 0; r_dst <= 0; r_op <= 0;
 		r_ae7 <= 0;
@@ -1624,7 +1713,7 @@ always @(posedge clk) begin
 		bq_chop <= (r_op == 7'h27);
 		// a request the pipeline or the state machine cannot take yet
 		// (the pipeline draining, or a source still being computed)
-		req_pend <= rq && !(fst == F_IDLE && (pipe_issue || !pbusy) &&
+		req_pend <= rq && !(fst == F_IDLE && !pend_capture && (pipe_issue || !pbusy) &&
 		                    !(frestore_unimp && frestore_resume));
 		// the multiplier's operands for an FMUL in P1 (the state machine
 		// is idle whenever the pipeline holds an operation)
@@ -1665,77 +1754,7 @@ always @(posedge clk) begin
 			fr_valid[fm_sel] <= 1;
 			fpu_used <= 1;
 		end
-		if (pend_capture) begin : pcap
-			// A released op's enabled exception was just deferred by the
-			// core.  Prepare the FPSP-parseable $30 e1 frame from the
-			// shadow (WinUAE fpsr_check_arithmetic_exception's 68040
-			// fsave_data recipe).  The e3 class -- OVFL/UNFL/INEX from
-			// the five arithmetic ops -- takes the else arm and prepares
-			// the $41/$60 BUSY frame.  Both arms set fstate_unimp, so a
-			// later FSAVE EXTRACTS the prepared frame instead of trapping.
-			reg [7:0] pv;
-			reg       st, sn;
-			pv = fp_exception_vector(fpsr[15:8] & fpcr[15:8]);
-			// (table 9-16 and WinUAE's 68040 recipe: an opclass 011
-			// store's frame has T set, its source in ETEMP -- a SNAN
-			// quieted -- and in FPTEMP; SNAN/OPERR/DZ keep a dyadic
-			// operation's destination in FPTEMP; OVFL/UNFL/INEX of FMOVE
-			// to a register, FABS and FNEG the intermediate result)
-			st = (sh_cmd[15:13] == 3'b011);
-			sn = (pv == `AP040_VEC_FP_SNAN) || (pv == `AP040_VEC_FP_OPERR) ||
-			     (pv == `AP040_VEC_FP_DZ);
-			if (st || sn || !arith5(sh_cmd[6:0])) begin
-				fstate_cmd1  <= frame_cmd1(sh_cmd);
-				fstate_cmd3  <= frame_cmd3(frame_cmd1(sh_cmd));
-				fstate_stag  <= sh_stag;
-				fstate_flags <= {1'b1, 1'b0, st};   // E1, T for a store
-				if (st) begin
-					fstate_fpt  <= sh_dst;              // the register stored
-					fstate_dtag <= sh_dtag;
-				end
-				else if (sn) begin
-					fstate_fpt  <= dyadic(sh_cmd[6:0]) ? sh_dst : 96'd0;
-					fstate_dtag <= dyadic(sh_cmd[6:0]) ? sh_dtag : 3'd0;
-				end
-				else begin
-					fstate_fpt  <= {wb_s, wb_e[14:0], 16'd0, wb_m};   // the intermediate
-					fstate_dtag <= 0;
-				end
-				fstate_et    <= (st && pv == `AP040_VEC_FP_SNAN) ? (sh_src | {33'd0, 1'b1, 62'd0}) : sh_src;
-				fstate_grs   <= (pv == `AP040_VEC_FP_SNAN) ? 3'd7 : 3'd1;
-				fstate_wbte15 <= (pv == `AP040_VEC_FP_SNAN) || (st && pv == `AP040_VEC_FP_UNFL);
-				fstate_busy  <= 0;
-				fstate_e1    <= 1;
-				fstate_unimp <= 1;
-			end
-			else begin
-				// e3 class: OVFL/UNFL/INEX from the five arithmetic ops
-				// prepare the $41/$60 BUSY frame with the internal
-				// intermediate captured at F_ROUND (WinUAE's 68040 BUSY
-				// recipe: e3, swizzled CMDREG3B, WBTEMP+GRS, src and dst
-				// operands -- dst only for the dyadic ops)
-				fstate_cmd1  <= frame_cmd1(sh_cmd);
-				fstate_cmd3  <= frame_cmd3(frame_cmd1(sh_cmd));
-				fstate_stag  <= sh_stag;
-				fstate_et    <= sh_src;
-				if ((sh_cmd[5:4] == 2'b10)) begin  // dyadic: 0x20-0x2F range
-					fstate_fpt  <= sh_dst;
-					fstate_dtag <= sh_dtag;
-				end
-				else begin
-					fstate_fpt  <= 0;
-					fstate_dtag <= 0;
-				end
-				fstate_flags <= 3'b010;   // E3
-				fstate_grs   <= wb_grs;
-				fstate_wbte15 <= (pv == `AP040_VEC_FP_UNFL);
-				fstate_wbt   <= {wb_s, wb_e[14:0], 16'd0, wb_m};
-				fstate_fpiar_c <= fpiar;
-				fstate_busy  <= 1;
-				fstate_e1    <= 1;        // arithmetic E-state (either tier)
-				fstate_unimp <= 1;
-			end
-		end
+		if (fst != F_CAP && fst != F_PCAP && fst != F_REST_LD) cap_step <= 4'd0;
 		if (fp_reset) begin
 			fpcr <= 0; fpsr <= 0; fpiar <= 0;
 			mv_st <= 0;
@@ -1759,21 +1778,10 @@ always @(posedge clk) begin
 			fstate_resig <= 0;
 		end
 		if (frestore_we) case (frestore_wf)
-			4'd0:  fstate_wbt[95:64] <= frestore_wd;
-			4'd1:  fstate_wbt[63:32] <= frestore_wd;
-			4'd2:  fstate_wbt[31:0]  <= frestore_wd;
-			4'd3:  fstate_fpiar_c    <= frestore_wd;
-			4'd4:  fstate_cmd3       <= frestore_wd[31:16];
 			4'd5:  begin fstate_stag <= frestore_wd[31:29]; fstate_grs <= frestore_wd[25:23]; end
-			4'd6:  fstate_cmd1       <= frestore_wd[31:16];
+			4'd6:  fstate_cmd1 <= frestore_wd[31:16];
 			4'd7:  begin fstate_dtag <= frestore_wd[31:29]; fstate_wbte15 <= frestore_wd[20]; end
-			4'd8:  fstate_flags      <= {frestore_wd[26], frestore_wd[25], frestore_wd[20]};
-			4'd9:  fstate_fpt[95:64] <= frestore_wd;
-			4'd10: fstate_fpt[63:32] <= frestore_wd;
-			4'd11: fstate_fpt[31:0]  <= frestore_wd;
-			4'd12: fstate_et[95:64]  <= frestore_wd;
-			4'd13: fstate_et[63:32]  <= frestore_wd;
-			4'd14: fstate_et[31:0]   <= frestore_wd;
+			4'd8:  fstate_flags <= {frestore_wd[26], frestore_wd[25], frestore_wd[20]};
 			default: ;
 		endcase
 		if (frestore_unimp) begin
@@ -1810,11 +1818,36 @@ always @(posedge clk) begin
 		end
 
 		nsel <= 2'd0;
+		shr_r <= 1'b0;
 		case (fst)
-			F_IDLE: if (frestore_unimp && frestore_resume) begin
-				// The frame, not the current register bank, supplies BOTH operands.
-				// FPIAR/FPCR are separately restored by software; do not replace
-				// FPIAR with the FRESTORE instruction address or frame FPIARCU.
+			F_IDLE: if (pend_capture) begin : pcap_start
+				reg [7:0] pv;
+				reg       st, sn, e1_cls;
+				pv     = fp_exception_vector(fpsr[15:8] & fpcr[15:8]);
+				st     = (sh_cmd[15:13] == 3'b011);
+				sn     = (pv == `AP040_VEC_FP_SNAN) || (pv == `AP040_VEC_FP_OPERR) ||
+				         (pv == `AP040_VEC_FP_DZ);
+				e1_cls = st || sn || !arith5(sh_cmd[6:0]);
+				fstate_cmd1   <= frame_cmd1(sh_cmd);
+				fstate_stag   <= sh_stag;
+				fstate_dtag   <= e1_cls ? (st ? sh_dtag : ((sn && dyadic(sh_cmd[6:0])) ? sh_dtag : 3'd0))
+				                        : ((sh_cmd[5:4] == 2'b10) ? sh_dtag : 3'd0);
+				fstate_flags  <= e1_cls ? {1'b1, 1'b0, st} : 3'b010;
+				fstate_grs    <= e1_cls ? ((pv == `AP040_VEC_FP_SNAN) ? 3'd7 : 3'd1) : wb_grs;
+				fstate_wbte15 <= e1_cls ? ((pv == `AP040_VEC_FP_SNAN) || (st && pv == `AP040_VEC_FP_UNFL))
+				                        : (pv == `AP040_VEC_FP_UNFL);
+				fstate_busy   <= !e1_cls;
+				fstate_e1     <= 1'b1;
+				fstate_unimp  <= 1'b1;
+				pcap_snan_st  <= e1_cls && st && (pv == `AP040_VEC_FP_SNAN);
+				pcap_fpt_mode <= e1_cls ? (st ? 2'd1 : (sn ? (dyadic(sh_cmd[6:0]) ? 2'd1 : 2'd0) : 2'd2))
+				                        : ((sh_cmd[5:4] == 2'b10) ? 2'd1 : 2'd0);
+				cap_step      <= 4'd0;
+				begin fst <= F_PCAP; wb_r <= 1'b0; acc_r <= 1'b0; end
+			end
+			else if (frestore_unimp && frestore_resume) begin
+				// The frame, not the current register bank, supplies BOTH operands
+				// from frame_ram[9..14] via F_REST_LD.
 				fpsr[15:8] <= 0;
 				fstate_unimp <= 0;
 				fstate_resig <= 0;
@@ -1827,15 +1860,8 @@ always @(posedge clk) begin
 				r_fmt <= 3'd2; // already converted to extended, even opclass 0
 				r_dst <= fstate_cmd1[9:7];
 				sh_cmd <= fstate_cmd1;
-				{a_s, a_e, a_m, a_t} <= unpack_x(fstate_et[95],
-				    restore_et_negative ? 15'd0 : fstate_et[94:80], fstate_et[63:0]);
-				{b_s, b_e, b_m, b_t} <= unpack_x(fstate_fpt[95],
-				    restore_fpt_negative ? 15'd0 : fstate_fpt[94:80], fstate_fpt[63:0]);
-				sh_v <= {fstate_et[63:0], 3'd0};
-				sh_cnt <= restore_shift(frestore_et15, fstate_et[94:80]);
-				loop_n <= restore_shift(frestore_fpt15, fstate_fpt[94:80]);
-				sh_ret <= F_RESTORE_A;
-				begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; end
+				cap_step <= 4'd0;
+				begin fst <= F_REST_LD; wb_r <= 1'b0; acc_r <= 1'b0; end
 			end
 			else if (pipe_issue) begin
 				// into the pipeline: complete as far as the core is concerned
@@ -1876,35 +1902,24 @@ always @(posedge clk) begin
 				// Retain the destination operand once at dispatch.  Later FPU
 				// states use this existing exception shadow instead of building
 				// another 80-bit asynchronous FP-register read port around r_dst.
-				sh_dst  <= {fr_dst_s, fr_dst_e, 16'd0, fr_dst_m};
-				sh_dtag <= fr_dst_ftag;
+				r_sh0_idx <= op_class[0];
+				sh_dtag   <= fr_dst_ftag;
 				{b_s, b_e, b_m, b_t} <=
 					fr_dst_ua;
-				// the operands as a datatype or unimplemented-instruction
-				// frame records them (F_CAP): the source raw -- a register's
-				// image; a memory operand in extended layout, a packed one
-				// in its split layout -- with its tag (an S/D denormal's is
-				// set where it is found); a store's register in both
 				if (op_class == 3'b011) begin
-					sh_dst  <= {fr_src_s, fr_src_e, 16'd0, fr_src_m};
 					sh_dtag <= fr_src_ftag;
 				end
 				if (op_class == 3'b010 && src_fmt == 3'd7) begin
-					sh_src  <= 96'd0;
 					sh_stag <= 3'd1;
 				end
 				else if (op_class == 3'b010 && src_fmt == 3'd3) begin
-					sh_src  <= {32'd0, din[63:0]};
 					sh_stag <= 3'd7;
-					sh_dst  <= {32'd0, din[63:32], din[95:64]};
 					sh_dtag <= 3'd0;
 				end
 				else if (op_class == 3'b010) begin
-					sh_src  <= {din[95], din[94:80], 16'd0, din[63:0]};
 					sh_stag <= frame_tag_x(din[94:80], din[63:0]);
 				end
 				else begin
-					sh_src  <= {fr_src_s, fr_src_e, 16'd0, fr_src_m};
 					sh_stag <= fr_src_ftag;
 					r_stag  <= fr_src_ftag;
 				end
@@ -2023,7 +2038,7 @@ always @(posedge clk) begin
 							// it alone skips the F_STDONE enabled-trap check
 							dout <= {a_s, a_e[14:0], 16'd0, a_m};
 							done <= 1; fpu_used <= 1;
-							begin fst <= F_IDLE; wb_r <= (F_IDLE == F_WB); acc_r <= 1'b0; end
+							begin fst <= F_IDLE; wb_r <= (F_IDLE == F_WB); acc_r <= 1'b0; shr_r <= 1'b0; end
 						end
 						3'd1, 3'd5: begin : pk_sd
 							// single or double: one form for both (sd_out); the
@@ -2047,7 +2062,7 @@ always @(posedge clk) begin
 								sh_v <= {a_m, 3'd0};
 								sh_cnt <= (den_sh > 18'sd127) ? 7'd127 : den_sh[6:0];
 								sh_ret <= F_PACKS;
-								begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; end
+								begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; shr_r <= 1'b1; end
 							end
 							else begin
 								dout <= sd_out;
@@ -2110,7 +2125,7 @@ always @(posedge clk) begin
 								sh_v <= {a_m, 3'd0};
 								sh_cnt <= 7'd63 - sE[6:0];
 								sh_ret <= F_PACKI;
-								begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; end
+								begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; shr_r <= 1'b1; end
 							end
 						end
 					endcase
@@ -2169,7 +2184,6 @@ always @(posedge clk) begin
 										r_stag <= 3'd0; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 									end
 									else begin
-										sh_src  <= {din[95], 15'h3F80, 16'd0, 1'b0, din[86:64], 40'd0};
 										sh_stag <= 3'd5;
 										cap_cmd <= {3'b010, r_fmt, r_dst, r_op};
 										cap_unimp <= 0; cap_t <= 0; cap_e1 <= 0; cap_pk <= 0;
@@ -2231,7 +2245,6 @@ always @(posedge clk) begin
 										r_stag <= 3'd0; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 									end
 									else begin
-										sh_src  <= {din[95], 15'h3C00, 16'd0, 1'b0, din[83:32], 11'd0};
 										sh_stag <= 3'd5;
 										cap_cmd <= {3'b010, r_fmt, r_dst, r_op};
 										cap_unimp <= 0; cap_t <= 0; cap_e1 <= 0; cap_pk <= 0;
@@ -2325,20 +2338,60 @@ always @(posedge clk) begin
 				begin fst <= nz_ret; wb_r <= (nz_ret == F_WB); acc_r <= acc_of(nz_ret); end
 			end
 
-			F_CAP: begin
-				// the datatype or unimplemented-instruction frame, from the
-				// shadow registers the deciding site prepared (one form for
-				// every site: the frame's operand multiplexers do not grow
-				// with the sites)
-				if (cap_unimp) begin
-					capture_unimp(cap_cmd, sh_src, sh_stag, sh_dst, sh_dtag);
-					if (cap_pk) fstate_flags <= 3'b100;   // E1 tells get_op to unpack
+			F_CAP, F_PCAP: begin
+				if (fst == F_CAP && cap_step == 4'd0) begin
+					fstate_cmd1   <= frame_cmd1(cap_cmd);
+					fstate_stag   <= sh_stag;
+					fstate_dtag   <= sh_dtag;
+					fstate_flags  <= cap_unimp ? {cap_pk, 2'b00} : {cap_e1, 1'b0, cap_t};
+					fstate_grs    <= 3'd0;
+					fstate_wbte15 <= 1'b0;
+					fstate_busy   <= !cap_unimp;
+					fstate_e1     <= cap_unimp ? 1'b0 : cap_e1;
+					fstate_unimp  <= 1'b1;
+					fstate_resig  <= 1'b0;
+					fpu_used      <= 1'b1;
+					pcap_snan_st  <= 1'b0;
+					pcap_fpt_mode <= 2'd1;
 				end
-				else begin
-					unsupp <= 1;
-					capture_datatype(cap_cmd, sh_src, sh_stag, sh_dst, sh_dtag, cap_t, cap_e1);
+				if (cap_step == 4'd15) begin
+					if (fst == F_CAP) begin
+						if (cap_unimp) unimp <= 1'b1;
+						else           unsupp <= 1'b1;
+					end
+					cap_step <= 4'd0;
+					begin fst <= F_IDLE; wb_r <= 1'b0; acc_r <= 1'b0; end
 				end
-				begin fst <= F_IDLE; wb_r <= (F_IDLE == F_WB); acc_r <= 1'b0; end
+				else cap_step <= cap_step + 4'd1;
+			end
+
+			F_REST_LD: begin
+				case (cap_step)
+					4'd1: rld_hi <= frame_rdata[31:16];
+					4'd2: b_m[63:32] <= frame_rdata;
+					4'd3: begin
+						{b_s, b_e, b_m, b_t} <= unpack_x(rld_hi[15],
+						    (frestore_fpt15 && rld_hi[14]) ? 15'd0 : rld_hi[14:0],
+						    {b_m[63:32], frame_rdata});
+						loop_n <= restore_shift(frestore_fpt15, rld_hi[14:0]);
+					end
+					4'd4: rld_hi <= frame_rdata[31:16];
+					4'd5: a_m[63:32] <= frame_rdata;
+					4'd6: begin
+						{a_s, a_e, a_m, a_t} <= unpack_x(rld_hi[15],
+						    (frestore_et15 && rld_hi[14]) ? 15'd0 : rld_hi[14:0],
+						    {a_m[63:32], frame_rdata});
+						sh_v   <= {a_m[63:32], frame_rdata, 3'd0};
+						sh_cnt <= restore_shift(frestore_et15, rld_hi[14:0]);
+						sh_ret <= F_RESTORE_A;
+					end
+					default: ;
+				endcase
+				if (cap_step == 4'd6) begin
+					cap_step <= 4'd0;
+					begin fst <= F_SHR; wb_r <= 1'b0; acc_r <= 1'b0; shr_r <= 1'b1; end
+				end
+				else cap_step <= cap_step + 4'd1;
 			end
 
 			F_RESTORE_A: begin
@@ -2346,19 +2399,18 @@ always @(posedge clk) begin
 				// format conversion, not an arithmetic rounding operation.
 				a_m <= sh_v[66:3];
 				if (a_t == T_NUM && sh_v[66:3] == 0) a_t <= T_ZERO;
-				sh_src <= {a_s, a_e[14:0], 16'd0, sh_v[66:3]};
+				r_sh0_idx <= 1'b0;
 				r_stag <= frame_tag_x(a_e[14:0], sh_v[66:3]);
 				sh_stag <= frame_tag_x(a_e[14:0], sh_v[66:3]);
 				sh_v <= {b_m, 3'd0};
 				sh_cnt <= loop_n;
 				sh_ret <= F_RESTORE_B;
-				begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; end
+				begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; shr_r <= 1'b1; end
 			end
 
 			F_RESTORE_B: begin
 				b_m <= sh_v[66:3];
 				if (b_t == T_NUM && sh_v[66:3] == 0) b_t <= T_ZERO;
-				sh_dst <= {b_s, b_e[14:0], 16'd0, sh_v[66:3]};
 				sh_dtag <= frame_tag_x(b_e[14:0], sh_v[66:3]);
 				begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_RESTORE_N; acc_r <= 1'b0; end
 				nsel <= 2'b01;
@@ -2392,7 +2444,6 @@ always @(posedge clk) begin
 			F_EXEC: begin
 				// operand shadow for a possible deferred-exception frame
 				if (!r_resume) begin
-					sh_src  <= {a_s, a_e[14:0], 16'd0, a_m};
 					sh_stag <= r_stag;
 				end
 				if (r_unimp) begin
@@ -2462,7 +2513,6 @@ always @(posedge clk) begin
 				// NaNs went through F_EXEC, which saved the source before
 				// quieting it. Keep that image for SNAN and datatype recovery.
 				if (!r_resume && a_t != T_NAN) begin
-					sh_src  <= {a_s, a_e[14:0], 16'd0, a_m};
 					sh_stag <= r_stag;
 				end
 				// FSUB family: fold the source sign
@@ -2586,7 +2636,7 @@ always @(posedge clk) begin
 							sh_v <= {aswap ? b_m : a_m, 3'd0};
 							sh_cnt <= (d > 17'd66) ? 7'd67 : d[6:0];
 							sh_ret <= F_ADDX;
-							begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b1; end
+							begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b1; shr_r <= 1'b1; end
 						end
 					end
 					4'd2: begin : bin_mul
@@ -2853,83 +2903,20 @@ always @(posedge clk) begin
 				// one form from the working registers (as F_BIN and F_EXEC
 				// record theirs), for every source format
 				if (mv_st) begin
-					sh_src  <= {a_s, a_e[14:0], 16'd0, a_m};
 					sh_stag <= r_stag;
 					mv_st   <= 1'b0;
 				end
 				if (a_t != T_NUM) begin fst <= F_WB; wb_r <= (F_WB == F_WB); acc_r <= 1'b0; end
 				else begin
-					case (pr)
-						2'd1: begin
-							up = round_up(a_m[40], a_m[39],
-							              (a_m[38:0] != 0) || (grs != 0), a_s);
-							inx = (a_m[39:0] != 0) || (grs != 0);
-							rmask = 64'hFFFF_FF00_0000_0000;
-						end
-						2'd2: begin
-							up = round_up(a_m[11], a_m[10],
-							              (a_m[9:0] != 0) || (grs != 0), a_s);
-							inx = (a_m[10:0] != 0) || (grs != 0);
-							rmask = 64'hFFFF_FFFF_FFFF_F800;
-						end
-						default: begin
-							up = round_up(a_m[0], grs[2], grs[1:0] != 0, a_s);
-							inx = (grs != 0);
-							rmask = 64'hFFFF_FFFF_FFFF_FFFF;
-						end
-					endcase
-					// one incrementer for the three precisions, formed beside
-					// the rounding decision (which only selects it): the
-					// sticky compare and the carry chain are not in series
-					mi = rd_mi;           // rd_pr is pr here
-					mr = up ? mi : {1'b0, a_m & rmask};
-					er = (up && mi[64]) ? (e_w + 18'sd1) : e_w;
-					if (mr[64]) mr = {2'b01, 63'd0};
-					// Range control: the rounding precision narrows the
-					// exponent range as well as the significand (softfloat's
-					// SOFTFLOAT_68K roundAndPackFloatx80 expOffset, 0x3F80
-					// single / 0x3C00 double), EXCEPT for FSGLMUL/FSGLDIV,
-					// which round through roundSigAndPackFloatx80 and keep
-					// the extended range.
-					// Extended (and the sgl class) use the RAW exponent
-					// convention: a working exponent of ZERO still packs as
-					// a normal result with exponent field 0 (the
-					// pseudo-denormal encoding) and no flags; tininess only
-					// starts below that, shifting by -er (softfloat probes:
-					// (0001-8000)/2 -> 0000-8000 clean, /4 -> 0000-4000
-					// UNFL, 2^-16380*2^-13 -> 0000-0020.. shift 10).
-					emax = op_sgl(r_op) ? 18'sd32766 :
-					       (pr == 2'd1) ? 18'sd16510 :
-					       (pr == 2'd2) ? 18'sd17406 : 18'sd32766;
-					emin = op_sgl(r_op) ? 18'sd0 :
-					       (pr == 2'd1) ? 18'sd16257 :
-					       (pr == 2'd2) ? 18'sd15361 : 18'sd0;
-					// (decided for the exponent with and without the rounding
-					// carry side by side, the carry selecting: a timing path)
-					ovf = (up && mi[64]) ? (e_w >= emax) : (e_w > emax);
-					// underflow from the intermediate result, before rounding
-					// (9.7.5: checked for underflow, then rounded; softfloat's
-					// roundAndPackFloatx80: zExp < expOffset + 1): a rounding
-					// carry into the normal range does not undo it
-					unf = (e_w < emin);
-					// WBTEMP capture for a possible BUSY frame: rounded for
-					// OVFL and the plain inexact path, unrounded for UNFL --
-					// the intermediate before rounding, its exponent with its
-					// significand (table 9-16): not the exponent a rounding
-					// carry raised
-					// -- for OVFL and INEX of the five arithmetic ops (the E3
-					// frame) WinUAE's getFloatInternalRoundedSome: the
-					// precision's kept bits rounded (the exponent with a
-					// rounding carry), the bits below them the unrounded
-					// significand's, one up when the rounding went up (table
-					// 9-16: INEX's intermediate before rounding).  For FMOVE
-					// to a register, FABS and FNEG it is the E1 frame's FPTEMP
-					// instead: the unrounded extended intermediate (WinUAE
-					// getFloatInternalFloatx80)
-					wb_s   <= a_s;
-					wb_e   <= (unf || !arith5(r_op)) ? e_w[16:0] : er[16:0];
-					wb_m   <= (unf || !arith5(r_op)) ? a_m :
-					          ((mr[63:0] & rd_mask) | ({24'd0, up ? (a_m[39:0] + 40'd1) : a_m[39:0]} & ~rd_mask));
+					inx  = rnd_inx;
+					up   = rnd_up;
+					mi   = rd_mi;
+					mr   = rnd_mr;
+					er   = rnd_er;
+					emax = rnd_emax;
+					emin = rnd_emin;
+					ovf  = rnd_ovf;
+					unf  = rnd_unf;
 					wb_grs <= grs;
 					if (ovf) begin
 						fpsr[12] <= 1;              // OVFL
@@ -3038,7 +3025,7 @@ always @(posedge clk) begin
 							e_w <= emin;
 							r_pr <= pr;
 							sh_ret <= F_UNFL;
-							begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; end
+							begin fst <= F_SHR; wb_r <= (F_SHR == F_WB); acc_r <= 1'b0; shr_r <= 1'b1; end
 						end
 					end
 					else begin
@@ -3348,6 +3335,50 @@ always @(posedge clk) begin
 		end
 		rdata_a <= bank_a[raddr_a];
 		rdata_b <= bank_b[raddr_b];
+	end
+end
+
+endmodule
+
+module ap040_sh_ram
+(
+	input             clk,
+	input             ce,
+	input             we,
+	input             waddr,
+	input      [79:0] wdata,
+	input             raddr,
+	output reg [79:0] rdata
+);
+
+(* ramstyle = "M10K, no_rw_check" *) reg [79:0] mem [0:1];
+
+always @(posedge clk) begin
+	if (ce) begin
+		if (we) mem[waddr] <= wdata;
+		rdata <= mem[raddr];
+	end
+end
+
+endmodule
+
+module ap040_frame_ram
+(
+	input             clk,
+	input             ce,
+	input             we,
+	input       [3:0] waddr,
+	input      [31:0] wdata,
+	input       [3:0] raddr,
+	output reg [31:0] rdata
+);
+
+(* ramstyle = "M10K, no_rw_check" *) reg [31:0] mem [0:15];
+
+always @(posedge clk) begin
+	if (ce) begin
+		if (we) mem[waddr] <= wdata;
+		rdata <= mem[raddr];
 	end
 end
 
