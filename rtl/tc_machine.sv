@@ -475,9 +475,9 @@ reg  [31:0] io_wdata;
 reg   [4:0] io_dev;
 reg         io_tmc;           // the access is in the TMC window
 
-reg  cpu_rst_q = 1'b0;
-always @(posedge clk) cpu_rst_q <= !nreset || !cpu_nresetout;
-wire dev_rst = !nreset || cpu_rst_q;
+reg  dev_rst;
+initial dev_rst = 1'b1;
+always @(posedge clk) dev_rst <= !nreset || !cpu_nresetout;
 
 wire        kms_power_key;
 wire        int_snd_ovrun;

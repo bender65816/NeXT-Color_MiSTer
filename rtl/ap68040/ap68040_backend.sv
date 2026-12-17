@@ -2222,6 +2222,7 @@ always_ff @(posedge clk) begin
 			wb_exc      <= 8'd2;
 			wb_exc_addr <= dm_st_faddr;
 			wb_exc_ssw  <= dm_st_fssw;
+			wb_ccr      <= ccr_b;
 		end
 		// maintenance done: WB completes next cycle; PTEST sets MMUSR; a
 		// push of CPUSH's that ended in TEA is an access error (7.6.1)

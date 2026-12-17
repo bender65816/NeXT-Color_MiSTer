@@ -174,6 +174,8 @@ wire scc_txd_a, scc_rxd_a, scc_txd_b, scc_rxd_b;
 wire scc_cts_a_n, scc_dcd_a_n, scc_rts_a_n, scc_dtr_a_n;
 wire scc_cts_b_n, scc_dcd_b_n, scc_rts_b_n, scc_dtr_b_n;
 wire mt32_newmode, mt32_available;
+reg  [1:0] mt32_avail_s = 2'b00;
+reg  [2:0] mt32_newmode_s = 3'b000;
 reg        mt32_info_req;
 reg  [7:0] mt32_info_disp;
 
@@ -225,7 +227,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(7)) hps_io
 
 	.buttons(buttons),
 	.status(status),
-	.status_menumask({13'd0, mt32_newmode, mt32_available, cfg_pending}),
+	.status_menumask({13'd0, mt32_newmode_s[1], mt32_avail_s[1], cfg_pending}),
 	.info_req(mt32_info_req),
 	.info(mt32_info_disp),
 
@@ -332,10 +334,14 @@ end
 // Registered, as the mono core learned (NeXT_MiSTer RESUME-20260925: the
 // reset nets fan out to thousands of flops; a register lets Quartus put
 // them on a global).
+reg [1:0] rst_sys_s  = 2'b11;
+reg [1:0] pll_lock_s = 2'b00;
 reg config_reset = 1, reset = 1;
 always @(posedge clk_sys) begin
-	config_reset <= RESET | status[0] | buttons[1] | (ioctl_download && rom_index) |
-	                ~rom_loaded | ~pll_locked;
+	rst_sys_s    <= {rst_sys_s[0], RESET};
+	pll_lock_s   <= {pll_lock_s[0], pll_locked};
+	config_reset <= rst_sys_s[1] | status[0] | buttons[1] | (ioctl_download && rom_index) |
+	                ~rom_loaded | ~pll_lock_s[1];
 	reset        <= config_reset | (kms_reset_cnt != 0);
 end
 
@@ -814,10 +820,13 @@ assign VGA_VS = ~vga_vs;
 wire uart_b = status[12];
 wire mt32_a = status[25];
 
-wire        mt32_reset    = status[40] | reset;
+wire        mt32_reset_req = status[40] | reset;
+reg   [1:0] mt32_rst_aud_s = 2'b11;
+always @(posedge CLK_AUDIO) mt32_rst_aud_s <= {mt32_rst_aud_s[0], mt32_reset_req};
+wire        mt32_reset    = mt32_rst_aud_s[1];
 wire        mt32_disable  = status[24];
-wire        mt32_use      = mt32_available & ~mt32_disable;
-wire        mt32_mute     = mt32_available &  mt32_disable;
+wire        mt32_use      = mt32_avail_s[1] & ~mt32_disable;
+wire        mt32_mute     = mt32_avail_s[1] &  mt32_disable;
 wire        mt32_midi_rx;
 wire [15:0] mt32_i2s_l, mt32_i2s_r;
 wire  [7:0] mt32_mode, mt32_rom, mt32_sf;
@@ -867,10 +876,9 @@ mt32pi mt32pi
 
 // OSD info on a mode change (status[42:41] = Yes), as ao486
 always @(posedge clk_sys) begin
-	reg old_mode;
-
-	old_mode <= mt32_newmode;
-	mt32_info_req <= (old_mode ^ mt32_newmode) && (status[42:41] == 2'd1);
+	mt32_avail_s   <= {mt32_avail_s[0], mt32_available};
+	mt32_newmode_s <= {mt32_newmode_s[1:0], mt32_newmode};
+	mt32_info_req  <= (mt32_newmode_s[2] ^ mt32_newmode_s[1]) && (status[42:41] == 2'd1);
 
 	mt32_info_disp <= (mt32_mode == 'hA2) ? (8'd1 + mt32_sf[2:0]) :
 	                  (mt32_mode == 'hA1 && mt32_rom == 0) ?  8'd9 :

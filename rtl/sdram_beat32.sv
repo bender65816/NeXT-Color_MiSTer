@@ -118,6 +118,8 @@ reg        fill_poisoned = 0;        // a push arrived while the line fill was r
 wire       line_done_now;
 reg        ack_seen = 0;
 reg        posted   = 0;             // the beat in flight was acked at capture
+reg        r_orphan;                 // req dropped mid-read (warm reset): discard stale ack
+initial    r_orphan = 1'b0;
 reg [26:2] r_addr;
 reg [31:0] r_wdata;
 reg  [3:0] r_be;
@@ -282,6 +284,7 @@ always @(posedge clk_sys) begin
 		line_valid     <= 0;
 		fill_pending   <= 0;
 		line_done_seen <= line_done_handoff;
+		r_orphan       <= 0;
 	end
 	else if (line_done_now) begin
 		line_done_seen <= line_done_handoff;
@@ -326,11 +329,14 @@ always @(posedge clk_sys) begin
 		fill_pending <= 1;
 	end
 
+	if (rbusy && !req) r_orphan <= 1'b1;
+
 	if (rbusy && (ack_handoff != ack_seen)) begin
 		ack_seen <= ack_handoff;
-		rbusy     <= 0;
+		rbusy    <= 0;
 		posted   <= 0;
-		if (!posted) begin
+		r_orphan <= 0;
+		if (!posted && !r_orphan && req) begin
 			rdata <= data_handoff;
 			ack   <= 1;
 		end

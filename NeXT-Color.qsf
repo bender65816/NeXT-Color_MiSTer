@@ -177,6 +177,11 @@ set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|tc_machine:m
 set_instance_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF -to "emu:emu|next_audio_adc:adc_input"
 set_instance_assignment -name AUTO_RESOURCE_SHARING ON -to "emu:emu|next_audio_adc:adc_input"
 
+# Route high-fanout synchronous reset registers on global clock spines
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|reset"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|config_reset"
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "emu:emu|tc_machine:machine|dev_rst"
+
 #set_global_assignment -name VERILOG_MACRO "MISTER_FB=1"
 
 #enable it only if 8bit indexed mode is used in core
