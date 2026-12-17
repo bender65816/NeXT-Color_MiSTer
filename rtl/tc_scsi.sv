@@ -236,21 +236,16 @@ assign int_scsi = dma_control[5] & status[7];   // ESPCTRL_ENABLE_INT & STAT_INT
 // above SCSI_UNITS times out exactly like an unmounted one, so 4 and 5 are
 // not modelled (150 ALMs and 190 registers of per-target state).
 localparam SCSI_UNITS = 4;       // targets 0..3; the host is 7
-// Two hard disks and the CD-ROM: targets 0, 1 and 3 are populated, target
-// 2 is not (it times out like an unmounted one).  The per-unit state is
-// stored for the three populated targets only (uidx: 0, 1, 3 -> 0, 1, 2),
-// which keeps the OSD slot = target numbering the ROM, NeXTSTEP and Main
-// (NEXT_CDROM_SLOT 3) all rely on while the fourth unit's state goes.
-localparam N_UNITS = 3;
+// Three hard disks and the CD-ROM: targets 0, 1, 2 (SC0..SC2) and target 3
+// (SC3 = Main's NEXT_CDROM_SLOT).
+localparam N_UNITS = 4;
 function automatic [1:0] uidx;
 	input [2:0] t;
-	// 0, 1, 3 -> 0, 1, 2; targets without a unit alias 0/1 (never used),
-	// which keeps every index inside the N_UNITS arrays
-	uidx = (t == 3'd3) ? 2'd2 : {1'b0, t[0]};
+	uidx = t[2] ? 2'd0 : t[1:0];
 endfunction
 function automatic has_unit;
 	input [2:0] t;
-	has_unit = (t < 3'd4) && (t != 3'd2);
+	has_unit = (t < 3'd4);
 endfunction
 integer mk;                      // mount scan index
 integer sk;                      // reset scan index
@@ -365,6 +360,8 @@ reg        msel;                 // the DATA OUT in flight is a CD MODE SELECT l
 localparam [1:0] FWD_IDLE = 2'd0, FWD_POSTCMD = 2'd1,
                  FWD_DO_CHK = 2'd2, FWD_FDO = 2'd3;
 (* syn_encoding = "user" *) reg  [1:0] fwd_ret;
+reg        cd_play_dirty;
+reg  [1:0] cd_rst_io;
 
 // Streaming DATA OUT sink for FORMAT UNIT defect lists, disk MODE SELECT
 // parameter lists, VERIFY (BytChk=1) and SEND DIAGNOSTIC payloads.
@@ -995,7 +992,13 @@ task automatic message_receive;
 			else if (v == 8'h06 || v == 8'h0C) begin
 				abort_cmd = 1;
 				if (v == 8'h0C) begin
-					if (t_is_cd) cd_stop_stb <= 1'b1;
+					if (t_is_cd) begin
+						cd_stop_stb <= 1'b1;
+						if (cd_play_dirty) begin
+							cd_play_dirty <= 1'b0;
+							cd_rst_io <= 2'd1;
+						end
+					end
 					sn_we       = 1'b1;
 					sn_code     = SC_NO_ERROR;
 					sn_val      = 1'b0;
@@ -1132,6 +1135,10 @@ task automatic start_command;
 				win_act <= 0;
 				msel <= 0;
 				cd_stop_stb <= 1'b1;
+				if (cd_play_dirty) begin
+					cd_play_dirty <= 1'b0;
+					cd_rst_io <= 2'd1;
+				end
 				do_sink <= 0; fmt_hdr <= 0; fmt_ip <= 0; msel_chk <= 0;
 				if (!configuration[6]) begin         // !CFG1_RESREPT
 					intstatus <= INTR_RST;
@@ -1346,8 +1353,9 @@ always @(posedge clk) begin
 		buf_pos <= 0; buf_limit <= 0; buf_disk <= 0;
 		fill_idx <= 0;
 		win_lba <= 0; win_alloc <= 0; win_len <= 0; win_act <= 0;
-		sd_abort_wait <= 0;
+		sd_abort_wait <= sd_ack_in;
 		msel <= 0; fwd_ret <= FWD_IDLE; cd_fwd_stb <= 0; cd_stop_stb <= 0;
+		cd_play_dirty <= 0; cd_rst_io <= 0;
 		do_sink <= 0; fmt_hdr <= 0; fmt_ip <= 0; fmt_dl_len <= 0; msel_chk <= 0; msel_ten <= 0;
 		sink_idx <= 0; sink_b2 <= 0; sink_left <= 0;
 		msel_bd_rem <= 0; msel_bd_idx <= 0; msel_blen_bad <= 0;
@@ -1387,6 +1395,22 @@ always @(posedge clk) begin
 		cd_stop_stb <= 0;
 		ack <= 0;
 		if (sd_abort_wait && !sd_ack_in) sd_abort_wait <= 0;
+		if (cd_rst_io == 2'd1) begin
+			if ((xst == X_IDLE || xst == X_INT_WAIT) &&
+			    !sd_hold && !sd_abort_wait && !win_act && !sd_rd && !sd_wr) begin
+				win_lba   <= WIN_CMD | (32'd3 << 20) | 32'hFF00;
+				sd_wr     <= 1'b1;
+				win_act   <= 1'b1;
+				cd_rst_io <= 2'd2;
+			end
+		end
+		else if (cd_rst_io == 2'd2) begin
+			if (sd_ack && !sd_abort_wait) sd_wr <= 1'b0;
+			else if (!sd_wr && !sd_ack) begin
+				win_act   <= 1'b0;
+				cd_rst_io <= 2'd0;
+			end
+		end
 		// the response length rides in the block's last two bytes
 		if (in_sd_rd && win_act && sd_buff_wr && !sd_bhigh) begin
 			if (sd_baddr == 9'd510) win_len[15:8] <= sd_buff_dout;
@@ -1510,12 +1534,19 @@ always @(posedge clk) begin
 			xst <= X_POSTCMD;
 			case (cdb0)
 				8'h12: begin                 // INQUIRY (lun independent)
-					win_lba <= WIN_RESP | {8'd0, 1'b0, t_unit, 20'd0} |
-					           ((cmd_lun != 3'd0) ? 32'h0008_0000 : 32'd0) | 32'h1200;
-					win_alloc <= {2'd0, cdb4};
-					buf_disk <= 0;
-					set_sense_noinfo(SC_NO_ERROR);
-					xst <= X_WIN_GO;
+					if (cdb1[0] || cdb2 != 8'h00) begin
+						t_status <= STAT_CHECK_COND;
+						set_sense_noinfo(SC_INVALID_CDB);
+						phase <= PHASE_ST;
+					end
+					else begin
+						win_lba <= WIN_RESP | {8'd0, 1'b0, t_unit, 20'd0} |
+						           ((cmd_lun != 3'd0) ? 32'h0008_0000 : 32'd0) | 32'h1200;
+						win_alloc <= {2'd0, cdb4};
+						buf_disk <= 0;
+						set_sense_noinfo(SC_NO_ERROR);
+						xst <= X_WIN_GO;
+					end
 				end
 				8'h03: begin                 // REQUEST SENSE (lun independent)
 					buf_limit <= (cdb4 == 0) ? 10'd4 :
@@ -1554,7 +1585,7 @@ always @(posedge clk) begin
 							xst <= X_WIN_GO;
 						end
 						8'h08, 8'h28, 8'hA8: begin // READ (6) / READ (10) / READ (12)
-							if (t_is_cd) cd_stop_stb <= 1'b1;
+							if (t_is_cd) begin cd_stop_stb <= 1'b1; cd_play_dirty <= 1'b0; end
 							lba <= cdb_lba;
 							blockcounter <= (cdb0 == 8'h08) ? {16'd0, cnt6} :
 							                (cdb0 == 8'h28) ? {16'd0, cnt10} : {cdb6, cdb7, cdb8, cdb9};
@@ -1902,7 +1933,7 @@ always @(posedge clk) begin
 
 		// fetch a response block from the HPS window into the buffer
 		X_WIN_GO: begin
-			if (sd_ack && !sd_abort_wait) begin
+			if (sd_ack && !sd_abort_wait && win_act) begin
 				sd_rd <= 0;
 				sd_read_owned <= 1;
 				xst <= X_WIN_ACK;
@@ -1951,7 +1982,7 @@ always @(posedge clk) begin
 		end
 
 		X_CMD_GO: begin
-			if (sd_ack && !sd_abort_wait) begin
+			if (sd_ack && !sd_abort_wait && win_act) begin
 				sd_wr <= 0;
 				xst <= X_CMD_ACK;
 			end
@@ -1964,7 +1995,10 @@ always @(posedge clk) begin
 		X_CMD_ACK: begin
 			if (!sd_ack) begin
 				win_act <= 0;
-				if (t_is_cd) cd_fwd_stb <= 1;
+				if (t_is_cd) begin
+					cd_fwd_stb <= 1;
+					cd_play_dirty <= 1;
+				end
 				xst <= (fwd_ret == FWD_DO_CHK)  ? X_DO_CHK :
 				       (fwd_ret == FWD_FDO)     ? X_FDO :
 				       (fwd_ret == FWD_POSTCMD) ? X_POSTCMD : X_IDLE;
@@ -1980,14 +2014,14 @@ always @(posedge clk) begin
 		end
 
 		X_INT_WAIT: begin
-			if (dly_us == 0) begin
+			if (dly_us == 0 && cd_rst_io == 2'd0) begin
 				status[7] <= 1'b1;
 				if (command0[6:0] == 7'h10 || command0[6:0] == 7'h18)
 					transfer_reported <= 1;
 				xst <= (dma_irq_resume == 2'd1) ? X_DI_CHK :
 				       (dma_irq_resume == 2'd2) ? X_DO_CHK : X_IDLE;
 			end
-			else if (tick) dly_us <= dly_us - 1'd1;
+			else if (tick && dly_us != 0) dly_us <= dly_us - 1'd1;
 		end
 
 		// scsi_read_sector()
@@ -2014,7 +2048,7 @@ always @(posedge clk) begin
 		end
 
 		X_SD_RD_GO: begin
-			if (sd_ack && !sd_abort_wait) begin
+			if (sd_ack && !sd_abort_wait && sd_rd) begin
 				sd_rd <= 0;
 				sd_read_owned <= 1;
 				xst <= X_SD_RD_ACK;
@@ -2053,7 +2087,7 @@ always @(posedge clk) begin
 		end
 
 		X_SD_WR_GO: begin
-			if (sd_ack && !sd_abort_wait) begin
+			if (sd_ack && !sd_abort_wait && sd_wr) begin
 				sd_wr <= 0;
 				xst <= X_SD_WR_ACK;
 			end
@@ -2304,11 +2338,22 @@ always @(posedge clk) begin
 					end
 				end
 				else if (dma_irq_resume == 2'd1 && dma_buf_size <= 4) begin
-					if (!ch_room) dma_hit_limit;
-					dma_irq_resume <= 0;
-					xst <= X_IDLE;
+					if (!ch_room) begin
+						dma_hit_limit;
+						dma_flush_count <= 0;
+						dma_irq_resume <= 0;
+						xst <= X_IDLE;
+					end
+					else if (dma_flush_count != 0) begin
+						dma_irq_resume <= 0;
+						xst <= X_DI_WR;
+					end
+					else begin
+						dma_irq_resume <= 0;
+						xst <= X_IDLE;
+					end
 				end
-				else xst <= (dma_buf_size > 4) ? X_DI_WR : X_DI_CHK;
+				else xst <= (dma_buf_size > 4 || dma_flush_count != 0) ? X_DI_WR : X_DI_CHK;
 			end
 		end
 
@@ -2752,6 +2797,7 @@ always @(posedge clk) begin
 						end
 					end
 					4'h1: syncoffset <= wdata[7:0];
+					4'h2: conf2 <= wdata[7:0] & 8'h7F;
 					default: ;
 				endcase
 			end
