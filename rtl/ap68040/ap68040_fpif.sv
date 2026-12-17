@@ -232,12 +232,10 @@ logic [95:0] f_dout, f_fmrd;
 logic  [3:0] f_cc;
 logic [31:0] f_crrd;
 logic        f_bsun_en;
-logic        s_unimp, s_busy, s_wbte15, s_e1pend, s_resume;
-logic [15:0] s_cmd1, s_cmd3;
-logic  [2:0] s_stag, s_dtag, s_flags, s_grs;
-logic [95:0] s_fpt, s_et, s_wbt;
-logic [31:0] s_fpiarc;
-// FRESTORE: the frame's words go to the FPU's frame registers as they are
+logic        s_unimp, s_busy, s_e1pend, s_resume;
+logic  [3:0] f_fraddr;
+logic [31:0] f_frdata;
+// FRESTORE: the frame's words go to the FPU's frame M10K as they are
 // read (f_rwe/f_rwf/f_rwd); the resume decision's few bits stay here
 logic        f_rwe;
 logic  [3:0] f_rwf;
@@ -261,16 +259,12 @@ ap040_fpu #(.PIPE(FPU_PIPE)) fpu (
 	.fpu_used(f_used), .pbusy(f_pbusy), .pdone(f_pdone),
 	.okv_next(f_okvn), .sel_x(1'b1), .aok_x(f_aok), .bok_x(f_bok),
 	.opmode_n(n_opm), .op_class_n(n_class), .src_fmt_n(n_fmt),
-	.fstate_unimp(s_unimp),
-	.fstate_cmd1(s_cmd1), .fstate_cmd3(s_cmd3),
-	.fstate_stag(s_stag), .fstate_dtag(s_dtag), .fstate_flags(s_flags),
-	.fstate_fpt(s_fpt), .fstate_et(s_et),
+	.fstate_unimp(s_unimp), .fstate_busy(s_busy),
+	.frame_raddr(f_fraddr), .frame_rdata(f_frdata),
 	.fsave_ack(f_fsave_ack), .frestore_idle(f_rest_idle), .frestore_unimp(f_rest_unimp),
 	.pend_capture(f_pendcap), .cur_vec(f_curvec),
 	.frestore_e1_pend(s_e1pend), .frestore_resume(s_resume),
 	.frestore_cusavepc(r_cusavepc), .frestore_et15(r_et15), .frestore_fpt15(r_fpt15),
-	.fstate_grs(s_grs), .fstate_wbte15(s_wbte15),
-	.fstate_busy(s_busy), .fstate_wbt(s_wbt), .fstate_fpiar_c(s_fpiarc),
 	.frestore_busy(r_busy),
 	.frestore_we(f_rwe), .frestore_wf(f_rwf), .frestore_wd(f_rwd),
 	.fp_reset(f_rst)
@@ -306,6 +300,7 @@ logic        mv_lsb, mv_rev, mv_st, mv_m1;
 logic  [2:0] slot;
 logic        mvr_wait;         // MVR: the raw read port's set-up cycle
 logic        crr_wait;         // CRR: the control register read's cycle
+logic        svw_wait;         // SVW: the frame M10K read's set-up cycle
 logic        get_from_fm;      // GET reads f_fmrd (MVR) rather than f_dout (DISP)
 logic  [1:0] sv_kind;          // FSAVE frame: 0 NULL, 1 IDLE, 2 UNIMP, 3 BUSY
 logic  [1:0] rs_kind;          // FRESTORE frame, same codes
@@ -502,46 +497,56 @@ always_ff @(posedge clk) begin
 	rs_k_q  <= rs_kind_of(av);
 end
 
-function automatic logic [31:0] busy_word(input logic [4:0] n);
-	case (n)
-		5'd0:  busy_word = BUSY_HDR;
-		5'd6:  busy_word = {s_wbt[95:80], 16'd0};
-		5'd7:  busy_word = s_wbt[63:32];
-		5'd8:  busy_word = s_wbt[31:0];
-		5'd10: busy_word = s_fpiarc;
-		5'd13: busy_word = {s_cmd3, 16'd0};
-		5'd15: busy_word = {s_stag, 3'd0, s_grs, 23'd0};
-		5'd16: busy_word = {s_cmd1, 16'd0};
-		5'd17: busy_word = {s_dtag, 8'd0, s_wbte15, 20'd0};
-		5'd18: busy_word = {5'd0, s_flags[2], s_flags[1], 4'd0, s_flags[0], 20'd0};
-		5'd19: busy_word = s_fpt[95:64];
-		5'd20: busy_word = s_fpt[63:32];
-		5'd21: busy_word = s_fpt[31:0];
-		5'd22: busy_word = s_et[95:64];
-		5'd23: busy_word = s_et[63:32];
-		5'd24: busy_word = s_et[31:0];
-		default: busy_word = 32'd0;
-	endcase
-endfunction
-function automatic logic [31:0] unimp_word(input logic [4:0] n0);
+// Shared frame word -> M10K slot (0..14, or 5'h1F for zero/header words) used
+// by both FSAVE (FC_SVW) and FRESTORE (FC_RSW).
+function automatic logic [4:0] frame_slot(input logic [1:0] kind, input logic [4:0] k);
 	logic [4:0] n;
-	n = (REV40 && n0 != 5'd0) ? n0 + 5'd2 : n0;   // $40 omits words 1 and 2
-	case (n)
-		5'd0:  unimp_word = UNIMP_HDR;
-		5'd1:  unimp_word = {s_cmd3, 16'd0};
-		5'd3:  unimp_word = {s_stag, 3'd0, s_grs, 23'd0};
-		5'd4:  unimp_word = {s_cmd1, 16'd0};
-		5'd5:  unimp_word = {s_dtag, 8'd0, s_wbte15, 20'd0};
-		5'd6:  unimp_word = {5'd0, s_flags[2], s_flags[1], 4'd0, s_flags[0], 20'd0};
-		5'd7:  unimp_word = s_fpt[95:64];
-		5'd8:  unimp_word = s_fpt[63:32];
-		5'd9:  unimp_word = s_fpt[31:0];
-		5'd10: unimp_word = s_et[95:64];
-		5'd11: unimp_word = s_et[63:32];
-		5'd12: unimp_word = s_et[31:0];
-		default: unimp_word = 32'd0;
+	frame_slot = 5'h1F;
+	if (kind == 2'd3) case (k)
+		5'd6:  frame_slot = 5'd0;
+		5'd7:  frame_slot = 5'd1;
+		5'd8:  frame_slot = 5'd2;
+		5'd10: frame_slot = 5'd3;
+		5'd13: frame_slot = 5'd4;
+		5'd15: frame_slot = 5'd5;
+		5'd16: frame_slot = 5'd6;
+		5'd17: frame_slot = 5'd7;
+		5'd18: frame_slot = 5'd8;
+		5'd19: frame_slot = 5'd9;
+		5'd20: frame_slot = 5'd10;
+		5'd21: frame_slot = 5'd11;
+		5'd22: frame_slot = 5'd12;
+		5'd23: frame_slot = 5'd13;
+		5'd24: frame_slot = 5'd14;
+		default: ;
 	endcase
+	else if (kind == 2'd2) begin
+		n = (REV40 && k != 5'd0) ? (k + 5'd2) : k;
+		case (n)
+			5'd1:  frame_slot = 5'd4;
+			5'd3:  frame_slot = 5'd5;
+			5'd4:  frame_slot = 5'd6;
+			5'd5:  frame_slot = 5'd7;
+			5'd6:  frame_slot = 5'd8;
+			5'd7:  frame_slot = 5'd9;
+			5'd8:  frame_slot = 5'd10;
+			5'd9:  frame_slot = 5'd11;
+			5'd10: frame_slot = 5'd12;
+			5'd11: frame_slot = 5'd13;
+			5'd12: frame_slot = 5'd14;
+			default: ;
+		endcase
+	end
 endfunction
+
+wire  [4:0] sv_slot     = frame_slot(sv_kind, imm[6:2]);
+wire        sv_need_ram = (imm[6:2] != 5'd0) && (sv_slot != 5'h1F);
+assign      f_fraddr    = sv_slot[3:0];
+wire [31:0] svw_hdr     = (sv_kind == 2'd3) ? BUSY_HDR :
+                          (sv_kind == 2'd2) ? UNIMP_HDR :
+                          (sv_kind == 2'd1) ? IDLE_HDR : 32'd0;
+wire [31:0] svw_word    = (imm[6:2] == 5'd0) ? svw_hdr :
+                          sv_need_ram        ? f_frdata : 32'd0;
 
 //--------------------------------------------------------------------------
 // the uop in EX
@@ -699,9 +704,10 @@ always_comb begin
 				end
 				res_g = ea_pd ? -{25'd0, kbytes(sv_now)} : {25'd0, kbytes(sv_now)};
 			end
-			FC_SVW: res_g = (sv_kind == 2'd3) ? busy_word(imm[6:2]) :
-			              (sv_kind == 2'd2) ? unimp_word(imm[6:2]) :
-			              (sv_kind == 2'd1) ? IDLE_HDR : 32'd0;
+			FC_SVW: begin
+				res_g = svw_word;
+				if (sv_need_ram && !svw_wait) hold = 1'b1;
+			end
 			FC_RS0: begin
 				if (bg || !ld_ok) hold = 1'b1;
 				else begin
@@ -749,9 +755,7 @@ always_comb begin
 		FC_DBCC: res = {bv[31:16], bv[15:0] - 16'd1};
 		FC_COND: res = {bv[31:8], {8{fp_cond(q_pred, f_cc)}}};   // FScc
 		FC_SV0:  res = (opw_q[5:3] == 3'd4) ? -{25'd0, kbytes(sv_now)} : {25'd0, kbytes(sv_now)};
-		FC_SVW:  res = (sv_kind == 2'd3) ? busy_word(imm[6:2]) :
-		               (sv_kind == 2'd2) ? unimp_word(imm[6:2]) :
-		               (sv_kind == 2'd1) ? IDLE_HDR : 32'd0;
+		FC_SVW:  res = svw_word;
 		FC_RS0:  res = {25'd0, kbytes(rs_k_q)};
 		default: ;
 	endcase
@@ -839,7 +843,7 @@ always_ff @(posedge clk) begin
 		go <= 1'b0; done_q <= 1'b0; fx_q <= 1'b0; eaa <= '0; eav <= 1'b0;
 		sx_v <= 1'b0; sx_vec <= '0; sx_fmt <= '0; sx_addr <= '0; sx_kill <= 1'b0;
 		list <= '0; mv_slots <= '0; mv_lsb <= 1'b0; mv_rev <= 1'b0; mv_st <= 1'b0; mv_m1 <= 1'b0;
-		slot <= '0; mvr_wait <= 1'b0; crr_wait <= 1'b0; get_from_fm <= 1'b0;
+		slot <= '0; mvr_wait <= 1'b0; crr_wait <= 1'b0; svw_wait <= 1'b0; get_from_fm <= 1'b0;
 		sv_kind <= '0; rs_kind <= '0;
 		f_req <= 1'b0; f_crwe <= 1'b0; f_iawe <= 1'b0; f_bsun <= 1'b0; f_fmwe <= 1'b0; f_rst <= 1'b0;
 		f_fsave_ack <= 1'b0; f_rest_idle <= 1'b0; f_rest_unimp <= 1'b0; f_pendcap <= 1'b0;
@@ -1050,6 +1054,10 @@ always_ff @(posedge clk) begin
 				// frameless fallback was taken as this uop's exception
 				pend <= 1'b0;
 			end
+			FC_SVW: if (sv_need_ram) begin
+				if (!svw_wait) svw_wait <= 1'b1;
+				else if (adv)  svw_wait <= 1'b0;
+			end
 			FC_RS0: if (adv) begin
 				rs_kind <= rs_kind_of(av);
 				r_busy  <= (av == BUSY_HDR);
@@ -1058,38 +1066,11 @@ always_ff @(posedge clk) begin
 				logic [4:0] k;
 				logic [4:0] f;             // the field it holds (ap040_fpu's frestore_wf)
 				k = immb[6:2];
-				f = 5'h1F;
+				f = frame_slot(rs_kind, k);
 				if (rs_kind == 2'd3) case (k)
 					5'd2:  r_cusavepc <= av[31:24];
-					5'd6:  f = 5'd0;
-					5'd7:  f = 5'd1;
-					5'd8:  f = 5'd2;
-					5'd10: f = 5'd3;
-					5'd13: f = 5'd4;
-					5'd15: begin f = 5'd5; r_et15 <= av[28]; end
-					5'd16: f = 5'd6;
-					5'd17: begin f = 5'd7; r_fpt15 <= av[28]; end
-					5'd18: f = 5'd8;
-					5'd19: f = 5'd9;
-					5'd20: f = 5'd10;
-					5'd21: f = 5'd11;
-					5'd22: f = 5'd12;
-					5'd23: f = 5'd13;
-					5'd24: f = 5'd14;
-					default: ;
-				endcase
-				else if (rs_kind == 2'd2) case (REV40 ? k + 5'd2 : k)
-					5'd1:  f = 5'd4;
-					5'd3:  f = 5'd5;
-					5'd4:  f = 5'd6;
-					5'd5:  f = 5'd7;
-					5'd6:  f = 5'd8;
-					5'd7:  f = 5'd9;
-					5'd8:  f = 5'd10;
-					5'd9:  f = 5'd11;
-					5'd10: f = 5'd12;
-					5'd11: f = 5'd13;
-					5'd12: f = 5'd14;
+					5'd15: r_et15     <= av[28];
+					5'd17: r_fpt15    <= av[28];
 					default: ;
 				endcase
 				f_rwe <= (f != 5'h1F);
@@ -1099,10 +1080,11 @@ always_ff @(posedge clk) begin
 			default: ;
 		endcase
 		if (!(ex_v && sub == FC_CRR)) crr_wait <= 1'b0;
+		if (!(ex_v && sub == FC_SVW)) svw_wait <= 1'b0;
 		// a request is done with when its uop leaves (a fused CHK may follow)
 		if (act && adv && sub == FC_DISP) go <= 1'b0;
 		if (kill) begin
-			go <= 1'b0; mvr_wait <= 1'b0; crr_wait <= 1'b0;
+			go <= 1'b0; mvr_wait <= 1'b0; crr_wait <= 1'b0; svw_wait <= 1'b0;
 		end
 	end
 end

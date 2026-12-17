@@ -416,9 +416,12 @@ ph_t         nph;
 //  * RTS: an 8-entry return stack, pushed by BSR/JSR records, popped by
 //    RTS records (not repaired after a redirect: a wrong entry only costs
 //    the redirect EX would have made anyway).
-logic  [1:0] bht_q;
-ap68040_lutram #(.AW(8), .DW(2)) bht (
-	.clk(clk), .we(bw_we), .waddr(bw_wa), .wdata(bw_wd), .raddr(qpc[8:1]), .q(bht_q)
+// Pack the 256 2-bit Bcc counters 8 per row (32 x 16 in 1 M10K for training,
+// and 32 x 8 MSBs in 1 single MLAB for D1 prediction instead of 8 256x2 MLABs).
+logic  [7:0] bht_row8;
+wire         bht_msb = bht_row8[qpc[3:1]];
+ap68040_lutram #(.AW(5), .DW(8)) bht (
+	.clk(clk), .we(bw_we), .waddr(bw_wa), .wdata(bw_wd8), .raddr(qpc[8:4]), .q(bht_row8)
 );
 // training counts from the table's current value (a copy read at the
 // training address), not from the value D1 read when it decoded the
@@ -426,34 +429,56 @@ ap68040_lutram #(.AW(8), .DW(2)) bht (
 // one is trained.  The copy is a block RAM: the training request is
 // registered with its read address, and the clock after it the counter is
 // read, updated and written to both copies.  A write in the clock the RAM
-// registered the read (the request just before, to the same counter) is
-// not in what it returns: that write's value is taken instead.
-logic  [1:0] bht_t, bht_c, bht_nd;
+// registered the read (the request just before, to the same row) is
+// not in what it returns: that write's row value is taken instead.
+logic [15:0] bht_t, bht_row_c, bw_wd16;
+logic  [7:0] bw_wd8;
+logic  [1:0] bht_c, bht_nd;
 logic        bw_we;
-logic  [7:0] bw_wa;
-logic  [1:0] bw_wd;
+logic  [4:0] bw_wa;
 logic        tr_v, tr_dis;           // the training request, a clock on
 logic  [7:0] tr_a;
 logic        wq_v;                   // the write of the clock before
-logic  [7:0] wq_a;
-logic  [1:0] wq_d;
-ap68040_sdpr #(.AW(8), .DW(2)) bht_tr (
-	.clk(clk), .we(bw_we), .waddr(bw_wa), .wdata(bw_wd), .raddr(bht_wa), .q(bht_t)
+logic  [4:0] wq_a;
+logic [15:0] wq_d;
+ap68040_sdpr #(.AW(5), .DW(16)) bht_tr (
+	.clk(clk), .we(bw_we), .waddr(bw_wa), .wdata(bw_wd16), .raddr(bht_wa[7:3]), .q(bht_t)
 );
-assign bht_c  = (wq_v && wq_a == tr_a) ? wq_d : bht_t;
-assign bht_nd = tr_dis ? ((bht_c == 2'd3) ? 2'd3 : bht_c + 2'd1)
-                       : ((bht_c == 2'd0) ? 2'd0 : bht_c - 2'd1);
+assign bht_row_c = (wq_v && wq_a == tr_a[7:3]) ? wq_d : bht_t;
+assign bht_c     = bht_row_c[{tr_a[2:0], 1'b0} +: 2];
+assign bht_nd    = tr_dis ? ((bht_c == 2'd3) ? 2'd3 : bht_c + 2'd1)
+                          : ((bht_c == 2'd0) ? 2'd0 : bht_c - 2'd1);
+always_comb begin
+	bw_wd16 = bht_row_c;
+	bw_wd16[{tr_a[2:0], 1'b0} +: 2] = bht_nd;
+	for (int k = 0; k < 8; k++) bw_wd8[k] = bw_wd16[2*k + 1];
+end
 assign bw_we  = tr_v;
-assign bw_wa  = tr_a;
-assign bw_wd  = bht_nd;
+assign bw_wa  = tr_a[7:3];
 always_ff @(posedge clk) begin
 	tr_v   <= nreset && bht_we;
 	tr_a   <= bht_wa;
 	tr_dis <= bht_dis;
 	wq_v   <= bw_we;
 	wq_a   <= bw_wa;
-	wq_d   <= bw_wd;
+	wq_d   <= bw_wd16;
 end
+// synthesis translate_off
+logic [1:0] sim_bht [256];
+initial for (int i = 0; i < 256; i++) sim_bht[i] = 2'd0;
+always_ff @(posedge clk) begin
+	if (tr_v) begin
+		logic [1:0] sc;
+		sc = sim_bht[tr_a];
+		sim_bht[tr_a] <= tr_dis ? ((sc == 2'd3) ? 2'd3 : sc + 2'd1)
+		                        : ((sc == 2'd0) ? 2'd0 : sc - 2'd1);
+	end
+	if (nreset && bht_msb !== sim_bht[qpc[8:1]][1]) begin
+		$display("FAIL: decode bht_msb %b != sim %b at qpc %h", bht_msb, sim_bht[qpc[8:1]][1], qpc);
+		$finish;
+	end
+end
+// synthesis translate_on
 // (a LUT RAM: one push, one read at the top and one at the pointer the
 // fetch resynchronizes to; never cleared -- an entry is read only below
 // the count of entries pushed)
@@ -683,8 +708,8 @@ always_comb begin
 			pcrel   = 1'b1;
 			teq     = (disp == bt_d2);
 			nrec.bst = disp[31];
-			nrec.bhc = bht_q;
-			nredir  = (a0.rt == UA_BSR) || (opw[11:8] == 4'h0) || (disp[31] ^ bht_q[1]);
+			nrec.bhc = {bht_msb, 1'b0};
+			nredir  = (a0.rt == UA_BSR) || (opw[11:8] == 4'h0) || (disp[31] ^ bht_msb);
 			lp_br   = (a0.rt == UA_BCC) && (opw[11:9] != 3'd0) && disp[31];
 			lp_ovr  = lp_br && lp_exit;
 			if (lp_ovr) nredir = 1'b0;
