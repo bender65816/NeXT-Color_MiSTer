@@ -233,8 +233,8 @@ initial begin
 	// PIO echo
 	tx(24'h123456); rx(24'h123456);
 	tx(24'hABCDEF); rx(24'hABCDEF);
-	if (dut.u_core.u_ext.mem[13'h1100] !== 24'hABCDEF) begin
-		$display("FAIL: ext RAM X:$8100 -> ext[$1100] = %06x", dut.u_core.u_ext.mem[13'h1100]); errors = errors + 1;
+	if (dut.u_core.u_ext.mem[15'h1100] !== 24'hABCDEF) begin
+		$display("FAIL: ext RAM X:$8100 -> ext[$1100] = %06x", dut.u_core.u_ext.mem[15'h1100]); errors = errors + 1;
 	end else $display("ok: X:$8100 is ext[$1100]");
 
 	// DSP -> host DMA, 24-bit (HM 01), RREQ: three bytes H M L per word
@@ -494,6 +494,135 @@ initial begin
 		rx(24'h000000);                              // SSISR TDE cleared
 		rx(24'h000000);                              // RX reads 0, not $CAFE77
 		rx(24'h000003);                              // SSR after RESET = 3
+	end
+
+	// ====================================================================
+	// Wave 4.2: Illegal ALU P:$003E trap, 2-word fast-IRQ slot 2 + SCI timer,
+	//           ORI/RTI SR mask (16'hAF7F), MOVEC SSH,SSH / SSH,SP guard,
+	//           and Mode 1 32-word Bootstrap P ROM execution
+	// ====================================================================
+	begin : parity_chk
+		reg [23:0] p3 [0:159];
+		reg [23:0] p_boot_img [0:6];
+		for (k = 0; k < 160; k = k + 1) p3[k] = 24'h000000;
+
+		p3[8'h00] = 24'h0c0040;                               // P:$0000 -> JMP $0040
+		p3[8'h02] = 24'h0d0059;                               // P:$0002 (Stack Error) -> JSR $0059
+		p3[8'h1c] = 24'h000000;                               // P:$001C (SCI Timer fast IRQ slot 1): NOP
+		p3[8'h1d] = 24'h44f400;                               // P:$001D..$001E (slot 2, 2-word!): MOVE #$13579B,X0
+		p3[8'h1e] = 24'h13579b;
+		p3[8'h3e] = 24'h0d005c;                               // P:$003E (Illegal Instruction) -> JSR $005C
+
+		// 1) MOVEC SSH,SSH and MOVEC SSH,SP at SP=0 -> no underflow, SP stays 0
+		p3[8'h40] = 24'h047cbc;                               // MOVEC SSH,SSH
+		p3[8'h41] = 24'h047bbc;                               // MOVEC SSH,SP
+		p3[8'h42] = 24'h044cbb;                               // MOVEC SP,A1 -> expect $000000
+		p3[8'h43] = 24'h0d0054;                               // JSR send_a1
+
+		// 2) ORI #$FF,MR & ORI #$FF,CCR mask unimplemented SR bits 14, 12, 7
+		p3[8'h44] = 24'h00fff8;                               // ORI #$FF,MR  -> MR &= $AF
+		p3[8'h45] = 24'h00fff9;                               // ORI #$FF,CCR -> CCR &= $7F
+		p3[8'h46] = 24'h00dfb8;                               // ANDI #$DF,MR (clear T bit 13 only; bits 14,12 remain 0 -> $8F)
+		p3[8'h47] = 24'h044cb9;                               // MOVEC SR,A1  -> expect $008F7F
+		p3[8'h48] = 24'h0d0054;                               // JSR send_a1
+
+		// 3) RTI SR mask: push SSH=$004E, SSL=$5FFF (bits 14,12,7 set, T=0), RTI -> SR=$0F7F
+		p3[8'h49] = 24'h054ebc;                               // MOVEC #$4E,SSH
+		p3[8'h4a] = 24'h54f400; p3[8'h4b] = 24'h005fff;       // MOVE #$5FFF,A1
+		p3[8'h4c] = 24'h04ccbd;                               // MOVEC A1,SSL
+		p3[8'h4d] = 24'h000004;                               // RTI -> P:$004E
+		p3[8'h4e] = 24'h044cb9;                               // MOVEC SR,A1 -> expect $000F7F
+		p3[8'h4f] = 24'h0d0054;                               // JSR send_a1
+		p3[8'h50] = 24'h0c0060;                               // JMP $0060
+
+		p3[8'h54] = 24'h0aa981; p3[8'h55] = 24'h000054;       // send_a1: JCLR #1,X:$FFE9,$0054
+		p3[8'h56] = 24'h547000; p3[8'h57] = 24'h00ffeb;       // MOVE A1,X:$FFEB
+		p3[8'h58] = 24'h00000c;                               // RTS
+
+		p3[8'h59] = 24'h55f400; p3[8'h5a] = 24'hbad57a;       // stack error ISR: B1 = $BAD57A
+		p3[8'h5b] = 24'h000004;                               // RTI
+		p3[8'h5c] = 24'h45f400; p3[8'h5d] = 24'hcafe3e;       // illegal ISR: X1 = $CAFE3E
+		p3[8'h5e] = 24'h000004;                               // RTI
+
+		// 4) Illegal parallel ALU opcode ($545804 = MOVE A1,X:(R0)+ with undef ALU $04)
+		p3[8'h60] = 24'h0000b8;                               // ANDI #$00,MR (SR.I=0, S=0, LF=0)
+		p3[8'h61] = 24'h0000b9;                               // ANDI #$00,CCR
+		p3[8'h62] = 24'h54f400; p3[8'h63] = 24'h111111;       // MOVE #$111111,A1
+		p3[8'h64] = 24'h547000; p3[8'h65] = 24'h000020;       // MOVE A1,X:$0020
+		p3[8'h66] = 24'h60f400; p3[8'h67] = 24'h000020;       // MOVE #$0020,R0
+		p3[8'h68] = 24'h45f400; p3[8'h69] = 24'h000000;       // MOVE #$000000,X1
+		p3[8'h6a] = 24'h54f400; p3[8'h6b] = 24'h999999;       // MOVE #$999999,A1
+		p3[8'h6c] = 24'h545804;                               // ILLEGAL parallel ALU -> traps to P:$003E
+		p3[8'h6d] = 24'h000000;                               // NOP
+		p3[8'h6e] = 24'h000000;                               // NOP
+		p3[8'h6f] = 24'h457000; p3[8'h70] = 24'h000021;       // MOVE X1,X:$0021
+		p3[8'h71] = 24'h54f000; p3[8'h72] = 24'h000021;       // MOVE X:$0021,A1 -> expect $CAFE3E
+		p3[8'h73] = 24'h0d0054;                               // JSR send_a1
+		p3[8'h74] = 24'h54f000; p3[8'h75] = 24'h000020;       // MOVE X:$0020,A1 -> expect $111111
+		p3[8'h76] = 24'h0d0054;                               // JSR send_a1
+		p3[8'h77] = 24'h607000; p3[8'h78] = 24'h000022;       // MOVE R0,X:$0022
+		p3[8'h79] = 24'h54f000; p3[8'h7a] = 24'h000022;       // MOVE X:$0022,A1 -> expect $000020
+		p3[8'h7b] = 24'h0d0054;                               // JSR send_a1
+
+		// 5) SCI Timer + 2-word fast-IRQ slot 2 (P:$001C..$001E sets X0 = $13579B and wakes WAIT)
+		p3[8'h7c] = 24'h44f400; p3[8'h7d] = 24'h000000;       // MOVE #0,X0
+		p3[8'h7e] = 24'h54f400; p3[8'h7f] = 24'h008000;       // MOVE #$008000,A1 (IPR[15:14]=2'b10)
+		p3[8'h80] = 24'h547000; p3[8'h81] = 24'h00ffff;       // MOVE A1,X:$FFFF (IPR)
+		p3[8'h82] = 24'h54f400; p3[8'h83] = 24'h000000;       // MOVE #0,A1 (CD=0, SCP=0 -> 64 clks)
+		p3[8'h84] = 24'h547000; p3[8'h85] = 24'h00fff2;       // MOVE A1,X:$FFF2 (SCCR)
+		p3[8'h86] = 24'h54f400; p3[8'h87] = 24'h002000;       // MOVE #$002000,A1 (SCR.TMIE=1)
+		p3[8'h88] = 24'h547000; p3[8'h89] = 24'h00fff0;       // MOVE A1,X:$FFF0 (SCR)
+		p3[8'h8a] = 24'h000086;                               // WAIT (woken by SCI Timer)
+		p3[8'h8b] = 24'h000000;                               // NOP (interrupt pipeline slot 0)
+		p3[8'h8c] = 24'h000000;                               // NOP (interrupt pipeline slot 1)
+		p3[8'h8d] = 24'h000000;                               // NOP (interrupt pipeline slot 2 -> fast IRQ runs!)
+		p3[8'h8e] = 24'h54f400; p3[8'h8f] = 24'h000000;       // MOVE #0,A1 (disable TMIE)
+		p3[8'h90] = 24'h547000; p3[8'h91] = 24'h00fff0;       // MOVE A1,X:$FFF0
+		p3[8'h92] = 24'h447000; p3[8'h93] = 24'h000023;       // MOVE X0,X:$0023
+		p3[8'h94] = 24'h54f000; p3[8'h95] = 24'h000023;       // MOVE X:$0023,A1 -> expect $13579B
+		p3[8'h96] = 24'h0d0054;                               // JSR send_a1
+
+		// 6) Software soft-reboot into Mode 1 32-word Bootstrap P ROM:
+		//    MOVEC #1,OMR -> 2 delay slots (ORI #$03,MR; JMP $0000) -> P:$0000 fetched from Bootstrap P ROM!
+		p3[8'h97] = 24'h0501ba;                               // MOVEC #1,OMR
+		p3[8'h98] = 24'h0003f8;                               // delay slot 1: ORI #$03,MR (mask IRQs)
+		p3[8'h99] = 24'h0c0000;                               // delay slot 2: JMP $0000 -> enters p_rom[0]!
+
+		// Program uploaded through the running 32-word Bootstrap P ROM:
+		p_boot_img[0] = 24'h54f400; p_boot_img[1] = 24'hb00756; // MOVE #$B00756,A1
+		p_boot_img[2] = 24'h0aa981; p_boot_img[3] = 24'h000002; // JCLR #1,X:$FFE9,$0002
+		p_boot_img[4] = 24'h547000; p_boot_img[5] = 24'h00ffeb; // MOVE A1,X:$FFEB
+		p_boot_img[6] = 24'h0c0006;                             // JMP $0006
+
+		scr2 = 32'h0000_0000; cyc(5);
+		scr2 = 32'h9000_0020; cyc(3);
+		for (i = 0; i < 160; i = i + 1) wr(1'b1, 4'b0111, {8'd0, p3[i]});
+		wr(1'b0, 4'b1000, 32'h0800_0000);            // ICR HF0
+		cyc(10);
+		wr(1'b0, 4'b1000, 32'h0000_0000);            // clear HF0 before soft-boot test!
+
+		rx(24'h000000);                              // 1) MOVEC SSH,SSH + SSH,SP -> SP=0
+		if (dut.u_core.b1 === 24'hbad57a) begin
+			$display("FAIL: spurious stack error P:$0002 fired"); errors = errors + 1;
+		end else $display("ok: MOVEC SSH,SSH / SSH,SP at SP=0 without underflow");
+		rx(24'h008f7f);                              // 2) ORI SR reserved bits masked ($AF7F)
+		rx(24'h000f7f);                              // 3) RTI SR reserved bits masked ($AF7F)
+		$display("ok: ORI and RTI mask SR with 16'hAF7F");
+		rx(24'hcafe3e);                              // 4a) Illegal parallel ALU trapped to P:$003E
+		rx(24'h111111);                              // 4b) X:$0020 was NOT overwritten
+		rx(24'h000020);                              // 4c) R0 was NOT post-incremented
+		$display("ok: illegal parallel ALU traps to P:$003E without side effects");
+		rx(24'h13579b);                              // 5) SCI Timer + 2-word fast-IRQ slot 2 returned cleanly!
+		$display("ok: SCI timer P:$001C + 2-word fast-IRQ slot 2 return");
+
+		// 6) Feed p_boot_img[0..6] via normal Host TX (polling TXDE) into the running 32-word Bootstrap P ROM,
+		//    then assert ICR.HF0 so P_13..P_1E exits DO loop, switches to Mode 2, and jumps to P:$0000!
+		cyc(60);
+		for (i = 0; i < 7; i = i + 1) tx(p_boot_img[i]);
+		cyc(60);
+		wr(1'b0, 4'b1000, 32'h0800_0000);            // ICR HF0=1 terminates P ROM bootstrap loop!
+		rx(24'hb00756);
+		$display("ok: Mode 1 32-word Bootstrap P ROM uploaded and launched program");
 	end
 
 	if (errors == 0) $display("PASS");

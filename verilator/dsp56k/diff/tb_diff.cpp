@@ -66,6 +66,12 @@ static bool is_excluded_op(uint32_t w) {
     uint32_t hi = w >> 16;
     if ((hi == 0x06 || hi == 0x0a || hi == 0x0b) && ((w >> 11) & 0x1f) == 0x0e) return true;
     if (hi == 0x07 && !(w & 0x8000)) return true;
+    // MOVEC SSH,SSH / MOVEC SSH,SP (RTL hardware-accurate stack-underflow guard)
+    if ((w & 0xffc0bf) == 0x0440bc && (((w >> 8) & 0x3f) == 0x3b || ((w >> 8) & 0x3f) == 0x3c)) return true;
+    // Undefined parallel ALU opcodes trap to P:$003E on hardware
+    if ((w >= 0x100000 || ((w >> 17) == 0x04 && !(w & 0x4000))) &&
+        ((w & 0xff) == 0x04 || (w & 0xff) == 0x08 || (w & 0xff) == 0x0c || (w & 0xff) == 0x15 || (w & 0xff) == 0x1d))
+        return true;
     return false;
 }
 
@@ -214,8 +220,8 @@ static void make_init(Init &in) {
             in.n[i] = rnd(0x10000);
         }
     }
-    // SR: scaling S1:S0, C/V/L etc. random; interrupt mask 3 (no interrupts)
-    in.sr = (rnd(4) << 10) | 0x0300 | rnd(0x80);
+    // SR: scaling S1:S0, C/V/L etc. random; interrupt mask 3 (no interrupts); mask reserved 0 bits
+    in.sr = ((rnd(4) << 10) | 0x0300 | rnd(0x80)) & 0xaf7f;
     in.omr = rnd(2) ? 0x04 : 0x00;           // DE (ROM tables) on / off, mode 0
     for (int i = 0; i < 512; i++) in.pint[i] = insn_word();
     for (int i = 0; i < 256; i++) { in.xint[i] = data24(); in.yint[i] = data24(); }
@@ -316,6 +322,7 @@ int main(int argc, char **argv) {
     top->int_host_rcv = 0; top->int_host_trx = 1; top->int_host_cmd = 0;
     top->int_ssi_rcv = 0; top->int_ssi_rcv_ex = 0;
     top->int_ssi_trx = 0; top->int_ssi_trx_ex = 0;
+    top->int_sci_trx = 0; top->int_sci_tmr = 0;
     top->msk_host_rcv = 0; top->msk_host_trx = 0; top->msk_host_cmd = 0;
     top->msk_ssi_rcv = 0; top->msk_ssi_trx = 0;
     top->ipr = 0; top->hc_vector = 0x12; top->boot_we = 0; top->boot_pos = 0;
@@ -358,8 +365,11 @@ int main(int argc, char **argv) {
             uint32_t c_cyc = dsp_core.instr_cycle;
             if (per_touch) { ends_per++; stop_nocmp = true; break; }
             if (dsp_core.mode == 1 || (dsp_core.registers[DSP_REG_OMR] & 3) == 1) { ends_mode++; stop_nocmp = true; break; }
-            // Hatari's bit-reverse with a zero modifier sets bit 16 (see dsp56k_core.sv)
+            // Hatari's bit-reverse with a zero modifier sets bit 16 (see dsp56k_core.sv);
+            // Hatari ORI/RTI leaves unimplemented SR bits 14,12,7 unmasked.
             for (int i = 0; i < 8; i++) dsp_core.registers[DSP_REG_R0 + i] &= 0xffff;
+            dsp_core.registers[DSP_REG_SR] &= 0xaf7f;
+            if (c_cyc >= 100 && dsp_core.pc == pc_before) { ends_und++; stop_nocmp = true; break; }
             St a, b;
             get_rtl(a); get_c(b);
             int bad = diff_st(a, b);

@@ -111,6 +111,7 @@ module next_dsp_periph #(
     output     [23:0] pery_rdata,
     input             soft_reset,
     input             hc_ack,
+    input             sci_tmr_ack,
 
     // interrupt lines to the core
     output            int_host_rcv,
@@ -120,6 +121,8 @@ module next_dsp_periph #(
     output            int_ssi_rcv_ex,
     output            int_ssi_trx,
     output            int_ssi_trx_ex,
+    output            int_sci_trx,
+    output            int_sci_tmr,
     output            msk_host_rcv,
     output            msk_host_trx,
     output            msk_host_cmd,
@@ -167,6 +170,9 @@ module next_dsp_periph #(
     reg [23:0] ssr, v_ssr;
     reg        started;                    // the start mode has been applied since the reset
     reg        pcc1, pcddr1;               // port C bit 1 control/dir (NeXT TXD interrupt)
+    reg        sci_tie, sci_tmie, sci_tmr_pend, sci_scp, sci_ext;
+    reg [11:0] sci_cd;
+    reg [20:0] sci_cnt;
 
     assign boot_data = {txh, txm, txl};
 
@@ -181,6 +187,8 @@ module next_dsp_periph #(
     assign int_ssi_rcv_ex = ENABLE_SSI ? ssisr[5] : 1'b0;
     assign int_ssi_trx    = ENABLE_SSI ? ssisr[6] : 1'b0;
     assign int_ssi_trx_ex = ENABLE_SSI ? ssisr[4] : 1'b0;
+    assign int_sci_trx    = sci_tie;
+    assign int_sci_tmr    = sci_tmie && sci_tmr_pend;
     assign msk_host_rcv   = hcr[0];
     assign msk_host_trx   = hcr[1];
     assign msk_host_cmd   = hcr[2];
@@ -331,6 +339,9 @@ module next_dsp_periph #(
     reg  [7:0] v_ssisr;
     reg        v_wait_tx, v_wait_rx, v_tx_active, v_roe_seen, v_tue_seen;
     reg        v_txvalid, v_txframe;
+    reg        v_sci_tie, v_sci_tmie, v_sci_tmr_pend, v_sci_scp, v_sci_ext;
+    reg [11:0] v_sci_cd;
+    reg [20:0] v_sci_cnt;
 
     task automatic upd_trdy;
         v_isr[2] = v_isr[1] & ~v_hsr[0];
@@ -433,6 +444,8 @@ module next_dsp_periph #(
         v_tx_active = tx_active; v_roe_seen = roe_seen; v_tue_seen = tue_seen;
         v_txvalid = 1'b0; v_txframe = ssi_tx_frame;
         v_ipr = ipr; v_ssr = ssr;
+        v_sci_tie = sci_tie; v_sci_tmie = sci_tmie; v_sci_tmr_pend = sci_tmr_pend;
+        v_sci_scp = sci_scp; v_sci_ext = sci_ext; v_sci_cd = sci_cd; v_sci_cnt = sci_cnt;
         rdv = 24'd0; rspec = 1'b0;
 
         // ---------------- start (dsp_core_start): mode 0 / 2 run at once ----------------
@@ -442,6 +455,17 @@ module next_dsp_periph #(
                 v_running = 1'b1; v_run_start = 1'b1; v_run_direct = 1'b1;
             end
         end
+
+        // ---------------- SCI baud/timer divider (X:$FFF0 SCR, X:$FFF2 SCCR) ----------------
+        if (dsp_run && v_running && !v_sci_ext) begin
+            if (v_sci_cnt >= (v_sci_scp ? {v_sci_cd, 9'h1ff} : {3'd0, v_sci_cd, 6'h3f})) begin
+                v_sci_cnt = 21'd0;
+                if (v_sci_tmie) v_sci_tmr_pend = 1'b1;
+            end else begin
+                v_sci_cnt = v_sci_cnt + 21'd1;
+            end
+        end
+        if (sci_tmr_ack) v_sci_tmr_pend = 1'b0;
 
         // ---------------- SSI slot ----------------
         if (ENABLE_SSI) begin
@@ -582,7 +606,18 @@ module next_dsp_periph #(
                         v_tx = perx_wdata;
                     end
                 end
+                6'h30: begin                           // SCR (also in backing store)
+                    v_sci_tie  = perx_wdata[12];
+                    v_sci_tmie = perx_wdata[13];
+                    if (!perx_wdata[13]) v_sci_tmr_pend = 1'b0;
+                end
                 6'h31: v_ssr = perx_wdata;
+                6'h32: begin                           // SCCR (also in backing store)
+                    v_sci_cd  = perx_wdata[11:0];
+                    v_sci_scp = perx_wdata[13];
+                    v_sci_ext = perx_wdata[15] & perx_wdata[14];
+                    v_sci_cnt = 21'd0;
+                end
                 6'h3f: v_ipr = perx_wdata;
                 6'h21: v_pcc1 = perx_wdata[1];         // PCC (also in the backing store)
                 6'h23: v_pcddr1 = perx_wdata[1];       // PCDDR (also in the backing store)
@@ -606,6 +641,8 @@ module next_dsp_periph #(
             v_wait_tx = 1'b1; v_wait_rx = 1'b1; v_tx_active = 1'b0;
             v_roe_seen = 1'b0; v_tue_seen = 1'b0;
             v_ssr = 24'h000003;
+            v_sci_tie = 1'b0; v_sci_tmie = 1'b0; v_sci_tmr_pend = 1'b0;
+            v_sci_scp = 1'b0; v_sci_ext = 1'b0; v_sci_cd = 12'd0; v_sci_cnt = 21'd0;
         end
 
         // ---------------- 68040 bus & DMA byte host accesses (single eval per reg) ----------------
@@ -639,6 +676,8 @@ module next_dsp_periph #(
             ssi_tx_valid <= 1'b0; ssi_tx_frame <= 1'b0;
         end
         ipr <= v_ipr; ssr <= v_ssr;
+        sci_tie <= v_sci_tie; sci_tmie <= v_sci_tmie; sci_tmr_pend <= v_sci_tmr_pend;
+        sci_scp <= v_sci_scp; sci_ext <= v_sci_ext; sci_cd <= v_sci_cd; sci_cnt <= v_sci_cnt;
 
         rx_spec_q <= perx_rd && rspec;
         rx_bcr_q  <= (perx_addr == 6'h3e);
@@ -665,6 +704,8 @@ module next_dsp_periph #(
             roe_seen <= 1'b0; tue_seen <= 1'b0;
             ssi_tx_valid <= 1'b0; ssi_tx_frame <= 1'b0;
             ipr <= 24'd0; ssr <= 24'd0;
+            sci_tie <= 1'b0; sci_tmie <= 1'b0; sci_tmr_pend <= 1'b0;
+            sci_scp <= 1'b0; sci_ext <= 1'b0; sci_cd <= 12'd0; sci_cnt <= 21'd0;
             rx_spec_q <= 1'b0;
             rx_bcr_q  <= 1'b0;
             clr_rd_q  <= 1'b0;
