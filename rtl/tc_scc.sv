@@ -89,6 +89,71 @@ generate if (CLK_HZ == 28000000) begin : g_clk28m
 			end
 		end
 	end
+end else if (CLK_HZ == 29000000) begin : g_clk29m
+	// Exact reduced ratios at 29 MHz: 3.6864M = 2304/18125, 4M = 4/29, 10M = 10/29
+	reg [14:0] acc_3684;
+	reg  [4:0] acc_4000, acc_10m;
+	always @(posedge clk) begin
+		if (reset) begin
+			acc_3684 <= 15'd0; acc_4000 <= 5'd0; acc_10m <= 5'd0;
+			en_3684  <= 1'b0;  en_4000  <= 1'b0; en_10m  <= 1'b0;
+		end else begin
+			if (acc_3684 >= 15'd15821) begin
+				acc_3684 <= acc_3684 - 15'd15821;
+				en_3684  <= 1'b1;
+			end else begin
+				acc_3684 <= acc_3684 + 15'd2304;
+				en_3684  <= 1'b0;
+			end
+			if (acc_4000 >= 5'd25) begin
+				acc_4000 <= acc_4000 - 5'd25;
+				en_4000  <= 1'b1;
+			end else begin
+				acc_4000 <= acc_4000 + 5'd4;
+				en_4000  <= 1'b0;
+			end
+			if (acc_10m >= 5'd19) begin
+				acc_10m <= acc_10m - 5'd19;
+				en_10m  <= 1'b1;
+			end else begin
+				acc_10m <= acc_10m + 5'd10;
+				en_10m  <= 1'b0;
+			end
+		end
+	end
+end else if (CLK_HZ == 30000000) begin : g_clk30m
+	// Exact reduced ratios at 30 MHz: 3.6864M = 384/3125, 4M = 2/15, 10M = 1/3
+	reg [11:0] acc_3684;
+	reg  [3:0] acc_4000;
+	reg  [1:0] cnt_10m;
+	always @(posedge clk) begin
+		if (reset) begin
+			acc_3684 <= 12'd0; acc_4000 <= 4'd0; cnt_10m <= 2'd0;
+			en_3684  <= 1'b0;  en_4000  <= 1'b0; en_10m  <= 1'b0;
+		end else begin
+			if (acc_3684 >= 12'd2741) begin
+				acc_3684 <= acc_3684 - 12'd2741;
+				en_3684  <= 1'b1;
+			end else begin
+				acc_3684 <= acc_3684 + 12'd384;
+				en_3684  <= 1'b0;
+			end
+			if (acc_4000 >= 4'd13) begin
+				acc_4000 <= acc_4000 - 4'd13;
+				en_4000  <= 1'b1;
+			end else begin
+				acc_4000 <= acc_4000 + 4'd2;
+				en_4000  <= 1'b0;
+			end
+			if (cnt_10m == 2'd2) begin
+				cnt_10m <= 2'd0;
+				en_10m  <= 1'b1;
+			end else begin
+				cnt_10m <= cnt_10m + 2'd1;
+				en_10m  <= 1'b0;
+			end
+		end
+	end
 end else begin : g_clk_gen
 	localparam [25:0] HZ_3684 = 26'd3686400;
 	localparam [25:0] HZ_4000 = 26'd4000000;
