@@ -352,6 +352,90 @@ initial begin
 		wr(3'd1, 8'h00); rd(3'd1, r0);
 		if (r0[5]) begin $display("FAIL CTS: RR0[5] high with cts_a_n=1"); errors++; end
 		cts_a_n = 1'b0;
+
+		// --- 6. 64B RX FIFO + WR3[5] Auto-Enables RTS/CTS flow control ---
+		// Enable WR3[5] ($E1 = Rx 8-bit | Auto Enables | Rx En) at 115200 baud
+		// (RTxC 3.6864 MHz / (2 * 16 * (0 + 2)) = 57600, or PCLK 10 MHz / (2*16*?)
+		// -> use RTxC 3.6864 MHz x16 TC=0 -> 57600 baud, or x16 PCLK 3.6864 MHz TC=0 = 57600)
+		wr(3'd4, 8'h00);                           // RTxC=3.6864 MHz, PCLK=3.6864 MHz
+		wr(3'd1, 8'h09); wr(3'd1, 8'h80); delay_us(10); // Channel A reset
+		wr(3'd1, 8'h0b); wr(3'd1, 8'h50);          // Rx/Tx clk = BRG
+		wr(3'd1, 8'h04); wr(3'd1, 8'h44);          // x16, 1 stop, no parity
+		wr(3'd1, 8'h0c); wr(3'd1, 8'h00);          // TC = 0 -> 115200/2 = 57600 baud
+		wr(3'd1, 8'h0d); wr(3'd1, 8'h00);
+		wr(3'd1, 8'h0e); wr(3'd1, 8'h03);          // BRG from PCLK + enable
+		wr(3'd1, 8'h03); wr(3'd1, 8'he1);          // WR3 = Rx 8-bit | Auto Enables | Rx En
+		wr(3'd1, 8'h05); wr(3'd1, 8'hea);          // WR5 = DTR | Tx 8-bit | Tx En | RTS
+
+		// (a) TX CTS holdoff: with cts_a_n=1 and WR3[5]=1, TX must stay idle until cts_a_n=0
+		cts_a_n = 1'b1;
+		delay_us(10);
+		wr(3'd3, 8'h55);
+		delay_us(120);                             // >6 bit times at 57600: txd_a must remain 1
+		if (txd_a !== 1'b1) begin
+			$display("FAIL AUTO_EN CTS: TX started while cts_a_n=1");
+			errors++;
+		end
+		fork
+			expect_tx(8'h55, 57600.0);
+			begin delay_us(5); cts_a_n = 1'b0; end
+		join
+
+		// (b) 56-byte RX burst without CPU reads: rts_a_n must assert (0) below 48B,
+		//     auto-deassert (1) once RX FIFO reaches 48B high-water mark, suffer zero
+		//     overrun across all 56 bytes, re-assert (0) once drained to <= 16B, and
+		//     deliver all 56 bytes in exact order.
+		if (rts_a_n !== 1'b0) begin
+			$display("FAIL AUTO_EN RTS: rts_a_n=%b before burst (want 0)", rts_a_n);
+			errors++;
+		end
+		for (k = 0; k < 47; k = k + 1) send_rx(8'h80 + k[7:0], 57600.0);
+		delay_us(5);
+		if (rts_a_n !== 1'b0) begin
+			$display("FAIL AUTO_EN RTS: rts_a_n deasserted early at 47 bytes");
+			errors++;
+		end
+		send_rx(8'h80 + 8'd47, 57600.0);           // 48th byte -> hits high-water mark
+		delay_us(5);
+		if (rts_a_n !== 1'b1) begin
+			$display("FAIL AUTO_EN RTS: rts_a_n=%b at 48 bytes (want 1)", rts_a_n);
+			errors++;
+		end
+		for (k = 48; k < 56; k = k + 1) send_rx(8'h80 + k[7:0], 57600.0); // 8 in-flight bytes
+		wr(3'd1, 8'h01); rd(3'd1, r1);
+		if (r1[5]) begin
+			$display("FAIL 64B RX FIFO: overrun set on 56-byte burst (RR1=%02x)", r1);
+			errors++;
+		end
+		for (k = 0; k < 56; k = k + 1) begin
+			wr(3'd1, 8'h00); rd(3'd1, r0);
+			if (!r0[0]) begin
+				$display("FAIL 64B RX FIFO: RR0[0] empty at byte %0d", k);
+				errors++;
+			end
+			rd(3'd3, q);
+			if (q !== (8'h80 + k[7:0])) begin
+				$display("FAIL 64B RX FIFO: byte %0d got %02x want %02x", k, q, 8'h80 + k[7:0]);
+				errors++;
+			end
+			if (k == 38 && rts_a_n !== 1'b1) begin // 17 bytes left -> still throttled
+				$display("FAIL AUTO_EN RTS: rts_a_n released early with 17 bytes left");
+				errors++;
+			end
+			if (k == 39) begin                     // 16 bytes left -> low-water release!
+				delay_us(2);
+				if (rts_a_n !== 1'b0) begin
+					$display("FAIL AUTO_EN RTS: rts_a_n=%b with 16 bytes left (want 0)", rts_a_n);
+					errors++;
+				end
+			end
+		end
+		wr(3'd1, 8'h00); rd(3'd1, r0);
+		if (r0[0]) begin
+			$display("FAIL 64B RX FIFO: RR0[0] still set after draining 56 bytes");
+			errors++;
+		end
+		else $display("ok   64B RX FIFO + WR3[5] Auto-Enables RTS/CTS flow control");
 	end
 
 	if (errors == 0) $display("PASS tb_tc_scc");

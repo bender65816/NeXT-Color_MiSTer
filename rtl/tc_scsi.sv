@@ -134,7 +134,7 @@ module tc_scsi #(
 	input      [63:0] img_size,
 	output      [2:0] sd_unit,
 	output     [31:0] sd_lba,
-	output reg        sd_rd,
+	output            sd_rd,
 	output reg        sd_wr,
 	input             sd_ack_in,
 	input      [13:0] sd_buff_addr,  // full hps_io width; one block used
@@ -286,8 +286,28 @@ initial begin
 end
 reg        win_act;              // a window transfer owns the CD-ROM slot
 reg        sd_abort_wait;        // wait for a still-asserted ack after reset/select
+reg        fg_sd_rd;             // foreground HPS block read request
+
+// Dual-bank (2 x 512 B in one 1024 x 8 SDP M10K) ping-pong read-ahead & 2-way
+// LRU sector cache.  While TDMA/PIO drains db_bank, pf_state prefetches the
+// active READ(6/10/12) command's next sector into ~db_bank in parallel.
+localparam [1:0] PF_IDLE = 2'd0, PF_GO = 2'd1, PF_ACK = 2'd2;
+(* syn_encoding = "user" *) reg [1:0] pf_state;
+reg        pf_rd;
+reg        pf_bank;
+reg        pf_discard;
+reg  [2:0] pf_unit;
+reg [31:0] pf_lba;
+wire       pf_busy = (pf_state != PF_IDLE);
+
+reg        db_bank;
+reg  [1:0] cache_valid;
+reg  [2:0] cache_unit [0:1];
+reg [31:0] cache_lba  [0:1];
+
+assign sd_rd = fg_sd_rd | pf_rd;
 wire [1:0] t_uidx = uidx(t_unit);
-assign sd_unit = win_act ? 3'd3 : t_unit;   // windows live on the CD-ROM slot
+assign sd_unit = pf_busy ? pf_unit : win_act ? 3'd3 : t_unit;   // windows live on the CD-ROM slot
 
 // The engine was written for one disk; keeping these names as views of
 // the connected target leaves every user of them unchanged.
@@ -339,11 +359,12 @@ reg  [1:0] flush_left;          // words of the pump after the current one
 //----------------------------------------------------------------------------
 
 //----------------------------------------------------------------------------
-// data buffer: one 512 byte sector, also carries the command responses.
-// Single write site and single registered read (block RAM discipline).
+// data buffer: two 512-byte banks (1024 x 8 simple dual-port M10K = 1 M10K),
+// supporting concurrent background read-ahead into ~db_bank while TDMA/PIO
+// drains db_bank, plus 2-way LRU sector caching and command responses.
 //----------------------------------------------------------------------------
 
-reg  [7:0] dbuf [0:511];
+(* ramstyle = "M10K" *) reg  [7:0] dbuf [0:1023];
 reg  [7:0] db_q;
 
 reg  [9:0] buf_pos, buf_limit;
@@ -483,7 +504,12 @@ localparam GAP_US    = 9'd100;    // ESP_IO tick
 reg  [8:0] gap_us;
 
 reg        sd_read_owned;
-assign sd_lba = win_act ? win_lba : lba;
+assign sd_lba = pf_busy ? pf_lba : win_act ? win_lba : lba;
+
+wire       cache_hit0 = cache_valid[0] && (cache_unit[0] == t_unit) && (cache_lba[0] == lba);
+wire       cache_hit1 = cache_valid[1] && (cache_unit[1] == t_unit) && (cache_lba[1] == lba);
+wire       cache_hit  = (cache_hit0 || cache_hit1) && !t_ejected;
+wire       miss_bank  = cache_valid[db_bank] ? ~db_bank : db_bank;
 
 //----------------------------------------------------------------------------
 // disk image mount and geometry (cylinders = blocks/128, rounded up).
@@ -566,9 +592,11 @@ wire       sd_bhigh = |sd_buff_addr[13:9];
 wire in_sd_rd = ((xst == X_SD_RD_GO) || (xst == X_SD_RD_ACK) ||
                  (xst == X_WIN_GO) || (xst == X_WIN_ACK)) &&
                 (sd_ack || sd_read_owned);
+wire in_pf_rd = (((pf_state == PF_GO) && sd_ack && !sd_abort_wait) ||
+                 (pf_state == PF_ACK));
 wire in_sd_wr = (xst == X_SD_WR_GO) || (xst == X_SD_WR_ACK) ||
                 (xst == X_CMD_GO) || (xst == X_CMD_ACK);
-assign sd_busy = sd_rd | sd_wr | sd_read_owned | in_sd_wr | win_act | sd_abort_wait |
+assign sd_busy = sd_rd | sd_wr | sd_read_owned | pf_busy | in_sd_wr | win_act | sd_abort_wait |
                  (xst == X_RD_SECT) | (xst == X_SD_RD_GO) | (xst == X_SD_RD_ACK) |
                  (xst == X_WR_SECT) | (xst == X_WIN_GO)   | (xst == X_CMD_FILL) |
                  (xst == X_CMD_GO);
@@ -577,21 +605,24 @@ reg        eng_we;
 reg  [8:0] eng_addr;
 reg  [7:0] eng_wd;
 
-wire       db_we   = in_sd_rd ? (sd_buff_wr & ~sd_bhigh) : eng_we;
-wire [8:0] db_addr = in_sd_rd ? sd_baddr :
-                     in_sd_wr ? sd_baddr : eng_addr;
-wire [7:0] db_wd   = in_sd_rd ? sd_buff_dout : eng_wd;
-
 // while the floppy owns the channel the engine addresses its buffer
 wire fdma = flp_select & flp_active;
+wire       eng_db_we = eng_we & ~fdma;
+wire       db_we     = (in_pf_rd | in_sd_rd) ? (sd_buff_wr & ~sd_bhigh) : eng_db_we;
+wire [9:0] db_waddr  = in_pf_rd ? {pf_bank, sd_baddr} :
+                       in_sd_rd ? {db_bank, sd_baddr} :
+                                  {db_bank, eng_addr};
+wire [7:0] db_wd     = (in_pf_rd | in_sd_rd) ? sd_buff_dout : eng_wd;
+wire [9:0] db_raddr  = {db_bank, in_sd_wr ? sd_baddr : eng_addr};
+
 wire [7:0] eng_q  = fdma ? flp_bq : db_q;
 assign flp_addr   = {1'b0, eng_addr};
 assign flp_bwe    = fdma & eng_we;
 assign flp_bwdata = eng_wd;
 
 always @(posedge clk) begin
-	if (db_we) dbuf[db_addr] <= db_wd;
-	db_q <= dbuf[db_addr];
+	if (db_we) dbuf[db_waddr] <= db_wd;
+	db_q <= dbuf[db_raddr];
 end
 
 assign sd_buff_din = db_q;
@@ -775,8 +806,8 @@ task automatic esp_disconnect_reset;
 		dly_cmd = DLY_DEF;
 		xst <= X_INT_WAIT;
 		ch_req <= 0;
-		if (sd_ack_in) sd_abort_wait <= 1;
-		sd_rd <= 0;
+		if (sd_ack_in && !pf_busy) sd_abort_wait <= 1;
+		fg_sd_rd <= 0;
 		sd_wr <= 0;
 		sd_read_owned <= 0;
 		win_act <= 0;
@@ -819,8 +850,8 @@ task automatic hard_reset;
 		cmd_inprogress <= 0;
 		cmd_waiting <= 0;
 		transfer_reported <= 0;
-		if (sd_ack_in) sd_abort_wait <= 1;
-		sd_rd <= 0;
+		if (sd_ack_in && !pf_busy) sd_abort_wait <= 1;
+		fg_sd_rd <= 0;
 		sd_wr <= 0;
 		sd_read_owned <= 0;
 		win_act <= 0;
@@ -1128,8 +1159,8 @@ task automatic start_command;
 				cmd_waiting <= 0;
 				xst <= X_IDLE;
 				ch_req <= 0;
-				if (sd_ack_in) sd_abort_wait <= 1;
-				sd_rd <= 0;
+				if (sd_ack_in && !pf_busy) sd_abort_wait <= 1;
+				fg_sd_rd <= 0;
 				sd_wr <= 0;
 				sd_read_owned <= 0;
 				win_act <= 0;
@@ -1229,8 +1260,8 @@ task automatic start_command;
 				// that word and drops its acknowledge).
 				ch_req <= 0;
 				flp_active <= 0;
-				if (sd_ack_in) sd_abort_wait <= 1;
-				sd_rd <= 0;
+				if (sd_ack_in && !pf_busy) sd_abort_wait <= 1;
+				fg_sd_rd <= 0;
 				sd_wr <= 0;
 				sd_read_owned <= 0;
 				win_act <= 0;
@@ -1380,8 +1411,14 @@ always @(posedge clk) begin
 		flp_done <= 0;
 		do_rem <= 0;
 		dly_us <= 0;
-		sd_rd <= 0; sd_wr <= 0;
+		fg_sd_rd <= 0; sd_wr <= 0;
 		sd_read_owned <= 0;
+		pf_state <= PF_IDLE; pf_rd <= 0; pf_bank <= 0; pf_discard <= 0;
+		pf_unit <= 0; pf_lba <= 0;
+		db_bank <= 0;
+		cache_valid <= 2'b00;
+		cache_unit[0] <= 0; cache_unit[1] <= 0;
+		cache_lba[0] <= 0;  cache_lba[1] <= 0;
 		ch_req <= 0; ch_we <= 0; ch_wdata <= 0;
 		ack <= 0; rdata <= 0;
 		eng_we <= 0; eng_addr <= 0; eng_wd <= 0;
@@ -1395,9 +1432,51 @@ always @(posedge clk) begin
 		cd_stop_stb <= 0;
 		ack <= 0;
 		if (sd_abort_wait && !sd_ack_in) sd_abort_wait <= 0;
+		if (eng_db_we) cache_valid[db_bank] <= 1'b0;
+
+		// Background sequential read-ahead FSM: while TDMA/PIO drains db_bank,
+		// prefetch the active READ(6/10/12) command's next sector into ~db_bank.
+		case (pf_state)
+			PF_IDLE: begin
+				if (cmd_busy && !flp_active && buf_disk && (phase == PHASE_DI) &&
+				    (buf_pos < buf_limit) && (blockcounter != 32'd0) &&
+				    lba_in_range && !t_ejected && !cache_hit &&
+				    !fg_sd_rd && !sd_wr && !sd_read_owned && !win_act &&
+				    (cd_rst_io == 2'd0) && !sd_hold && !sd_abort_wait) begin
+					pf_state   <= PF_GO;
+					pf_rd      <= 1'b1;
+					pf_bank    <= ~db_bank;
+					pf_unit    <= t_unit;
+					pf_lba     <= lba;
+					pf_discard <= 1'b0;
+					cache_valid[~db_bank] <= 1'b0;
+				end
+			end
+			PF_GO: begin
+				if (sd_ack && !sd_abort_wait && pf_rd) begin
+					pf_rd    <= 1'b0;
+					pf_state <= PF_ACK;
+				end
+			end
+			PF_ACK: begin
+				if (!sd_ack) begin
+					pf_state <= PF_IDLE;
+					if (!pf_discard) begin
+						cache_valid[pf_bank] <= 1'b1;
+						cache_unit[pf_bank]  <= pf_unit;
+						cache_lba[pf_bank]   <= pf_lba;
+					end
+				end
+			end
+			default: begin
+				pf_state <= PF_IDLE;
+				pf_rd    <= 1'b0;
+			end
+		endcase
+
 		if (cd_rst_io == 2'd1) begin
-			if ((xst == X_IDLE || xst == X_INT_WAIT) &&
-			    !sd_hold && !sd_abort_wait && !win_act && !sd_rd && !sd_wr) begin
+			if ((xst == X_IDLE || xst == X_INT_WAIT) && !pf_busy &&
+			    !sd_hold && !sd_abort_wait && !win_act && !fg_sd_rd && !sd_wr) begin
 				win_lba   <= WIN_CMD | (32'd3 << 20) | 32'hFF00;
 				sd_wr     <= 1'b1;
 				win_act   <= 1'b1;
@@ -1516,7 +1595,7 @@ always @(posedge clk) begin
 		end
 
 		// SCSI_Emulate_Command()
-		X_DISPATCH: begin : dispatch
+		X_DISPATCH: if (!pf_busy) begin : dispatch
 			reg [15:0] cnt6;
 			reg [15:0] cnt10;
 			// esp_select() clears the completed select command before
@@ -1598,6 +1677,8 @@ always @(posedge clk) begin
 							read_sector(2'd0);
 						end
 						8'h0A, 8'h2A, 8'h2E, 8'hAA: begin // WRITE (6) / WRITE (10) / WRITE AND VERIFY (10) / WRITE (12)
+							cache_valid <= 2'b00;
+							pf_discard <= 1'b1;
 							lba <= cdb_lba;
 							blockcounter <= (cdb0 == 8'h0A)  ? {16'd0, cnt6} :
 							                (cdb0 != 8'hAA) ? {16'd0, cnt10} : {cdb6, cdb7, cdb8, cdb9};
@@ -1786,9 +1867,11 @@ always @(posedge clk) begin
 							phase <= PHASE_ST;
 							// LoEj: stop ejects the medium, start loads it again
 							if (t_is_cd && cdb4[1]) begin
-								eject_tog  <= ~eject_tog;
-								eject_unit <= t_unit;
-								eject_val  <= !cdb4[0];
+								eject_tog   <= ~eject_tog;
+								eject_unit  <= t_unit;
+								eject_val   <= !cdb4[0];
+								cache_valid <= 2'b00;
+								pf_discard  <= 1'b1;
 							end
 							if (t_is_cd) begin
 								win_lba <= WIN_CMD | {8'd0, 1'b0, t_unit, 20'd0} | 32'h1B00;
@@ -1803,6 +1886,8 @@ always @(posedge clk) begin
 							phase <= PHASE_ST;
 						end
 						8'h04: begin         // FORMAT UNIT (supports FmtData=1 defect list header + entries)
+							cache_valid <= 2'b00;
+							pf_discard <= 1'b1;
 							if (t_is_cd) begin
 								t_status <= STAT_CHECK_COND;
 								set_sense_noinfo(SC_INVALID_CMD);
@@ -1932,14 +2017,15 @@ always @(posedge clk) begin
 		end
 
 		// fetch a response block from the HPS window into the buffer
-		X_WIN_GO: begin
+		X_WIN_GO: if (!pf_busy) begin
 			if (sd_ack && !sd_abort_wait && win_act) begin
-				sd_rd <= 0;
+				fg_sd_rd <= 0;
 				sd_read_owned <= 1;
 				xst <= X_WIN_ACK;
 			end
 			else if (!sd_hold && !sd_abort_wait && !win_act) begin
-				sd_rd <= 1;
+				cache_valid[db_bank] <= 1'b0;
+				fg_sd_rd <= 1;
 				win_act <= 1;
 				win_len <= 0;
 			end
@@ -1981,7 +2067,7 @@ always @(posedge clk) begin
 			else xst <= X_CMD_GO;
 		end
 
-		X_CMD_GO: begin
+		X_CMD_GO: if (!pf_busy) begin
 			if (sd_ack && !sd_abort_wait && win_act) begin
 				sd_wr <= 0;
 				xst <= X_CMD_ACK;
@@ -2033,10 +2119,7 @@ always @(posedge clk) begin
 				       (rd_ret == 2'd2) ? X_PIO_RD :
 				       X_POSTCMD;
 			end
-			else if (lba_in_range) begin
-				xst <= X_SD_RD_GO;
-			end
-			else begin
+			else if (!lba_in_range) begin
 				t_status <= STAT_CHECK_COND;
 				set_sense_lba_src(SNI_LBA);
 				phase <= PHASE_ST;
@@ -2045,20 +2128,41 @@ always @(posedge clk) begin
 				       (rd_ret == 2'd2) ? X_PIO_RD :
 				       X_POSTCMD;
 			end
+			else if (cache_hit) begin
+				db_bank <= cache_hit1;
+				buf_pos <= 0;
+				buf_limit <= 10'd512;
+				t_status <= STAT_GOOD;
+				set_sense_noinfo(SC_NO_ERROR);
+				lba <= lba + 1'd1;
+				blockcounter <= blockcounter - 1'd1;
+				xst <= (rd_ret == 2'd1 || rd_ret == 2'd3) ?
+				       ((dma_control[4] || pad_mode) ? X_DI_CHK : X_FDI_CHK) :
+				       (rd_ret == 2'd2) ? X_PIO_RD :
+				       X_POSTCMD;
+			end
+			else if (!pf_busy) begin
+				db_bank <= miss_bank;
+				cache_valid[miss_bank] <= 1'b0;
+				xst <= X_SD_RD_GO;
+			end
 		end
 
-		X_SD_RD_GO: begin
-			if (sd_ack && !sd_abort_wait && sd_rd) begin
-				sd_rd <= 0;
+		X_SD_RD_GO: if (!pf_busy) begin
+			if (sd_ack && !sd_abort_wait && fg_sd_rd) begin
+				fg_sd_rd <= 0;
 				sd_read_owned <= 1;
 				xst <= X_SD_RD_ACK;
 			end
-			else if (!sd_hold && !sd_abort_wait) sd_rd <= 1;
+			else if (!sd_hold && !sd_abort_wait) fg_sd_rd <= 1;
 		end
 
 		X_SD_RD_ACK: begin
 			if (!sd_ack) begin
 				sd_read_owned <= 0;
+				cache_valid[db_bank] <= 1'b1;
+				cache_unit[db_bank]  <= t_unit;
+				cache_lba[db_bank]   <= lba;
 				buf_pos <= 0;
 				buf_limit <= 10'd512;
 				t_status <= STAT_GOOD;
@@ -2074,6 +2178,8 @@ always @(posedge clk) begin
 
 		// scsi_write_sector()
 		X_WR_SECT: begin
+			cache_valid <= 2'b00;
+			pf_discard  <= 1'b1;
 			if (lba_in_range) begin
 				xst <= X_SD_WR_GO;
 			end
@@ -2086,7 +2192,7 @@ always @(posedge clk) begin
 			end
 		end
 
-		X_SD_WR_GO: begin
+		X_SD_WR_GO: if (!pf_busy) begin
 			if (sd_ack && !sd_abort_wait && sd_wr) begin
 				sd_wr <= 0;
 				xst <= X_SD_WR_ACK;
@@ -2361,7 +2467,8 @@ always @(posedge clk) begin
 		// transfer info, data out (memory to disk)
 		//------------------------------------------------------------
 		X_DO_CHK: begin
-			if (!flp_active && transfer_reported) xst <= X_IDLE;
+			if (!flp_active && pf_busy) ;
+			else if (!flp_active && transfer_reported) xst <= X_IDLE;
 			else if (pad_mode) begin
 				if (mode_dma && counter == 0) begin
 					intstatus <= INTR_BS;
@@ -2554,7 +2661,7 @@ always @(posedge clk) begin
 		end
 
 		X_FDO: begin
-			if (cpu_fifo_access) ;
+			if (cpu_fifo_access || pf_busy) ;
 			else if (transfer_reported) xst <= X_IDLE;
 			else if (mode_dma && gap_us != 0) ;
 			else if (mode_dma && counter == 0) begin
@@ -2882,6 +2989,8 @@ always @(posedge clk) begin
 				sense_code[uidx(sk[2:0])] <= SC_NO_ERROR;
 				sense_valid[uidx(sk[2:0])] <= 0;
 				sense_info[uidx(sk[2:0])] <= 0;
+				cache_valid <= 2'b00;
+				pf_discard  <= 1'b1;
 			end
 		end
 	end

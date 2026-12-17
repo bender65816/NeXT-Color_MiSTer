@@ -146,8 +146,9 @@ module z8530_scc #(
 reg [3:0] reg_ptr_a;
 reg [3:0] reg_ptr_b;
 
-// Auto-Enable deferred /RTS deassert hold (clk domain)
+// Auto-Enable deferred /RTS deassert hold + RX FIFO watermark backpressure (clk domain)
 reg        rts_hold_a, rts_hold_b;
+reg        rx_rts_throttled_a, rx_rts_throttled_b;
 
 // Write Registers for Channel A (WR0-WR15)
 reg [7:0] wr0_a, wr1_a, wr2_a, wr3_a, wr4_a, wr5_a, wr6_a, wr7_a;
@@ -293,11 +294,12 @@ wire write_en   = chip_sel & ~wr_cmd_n_p/*wr_n*/;
 
 assign data_oe  = read_en;
 
-// RTS and DTR outputs. With Auto Enables, RTS deassert is deferred (see the
-// rts_hold_* logic below); assert is always immediate.
-assign rtsa_n = ~(wr5_a[1] | rts_hold_a);  // RTS bit in WR5
+// RTS and DTR outputs. With Auto Enables, RTS deassert is deferred until TX
+// drains, and RTS also auto-deasserts on RX FIFO high-water mark (>= 48/64 B)
+// until drained to <= 16/64 B (disabled when WR3[5]=0 or in local loopback).
+assign rtsa_n = ~((wr5_a[1] | rts_hold_a) & ~rx_rts_throttled_a);
 assign dtra_n = ~wr5_a[7];  // DTR bit in WR5
-assign rtsb_n = ~(wr5_b[1] | rts_hold_b);
+assign rtsb_n = ~((wr5_b[1] | rts_hold_b) & ~rx_rts_throttled_b);
 assign dtrb_n = ~wr5_b[7];
 
 // TX data outputs. WR5[4] (Send Break) forces the line low regardless of FSM.
@@ -736,6 +738,8 @@ reg  [7:0]  rx_fifo_wdata_a_s, rx_fifo_wdata_b_s;
 reg         rx_fifo_wen_a_s, rx_fifo_wen_b_s;
 wire        rx_fifo_wfull_a, rx_fifo_wfull_b;   // sclk-side full for FSM
 wire        rx_fifo_rempty_a, rx_fifo_rempty_b; // clk-side empty for CPU
+wire        rx_fifo_rhigh_a,  rx_fifo_rhigh_b;  // clk-side RX high-water (>= 48/64)
+wire        rx_fifo_rlow_a,   rx_fifo_rlow_b;   // clk-side RX low-water  (<= 16/64)
 wire [7:0]  rx_fifo_rdata_a, rx_fifo_rdata_b;
 // RX FIFO pop on CPU read of the RX byte. Data-port reads (d_c=1) always pop.
 // Control-port reads of RR8 (d_c=0 && reg_ptr=8) also pop when RR8_CTRL_POP=1
@@ -1322,7 +1326,8 @@ scc_async_fifo #(.DW(8), .AW(2), .SINGLE_CLOCK(SINGLE_CLOCK)) u_tx_fifo_a (
     .wdata(data_in), .wfull(tx_fifo_wfull_a), .wempty(tx_fifo_wempty_a),
     .rclk(sclk_a), .rrst_n(sreset_n_a & ~rst_a_sclk),
     .ren(tx_fifo_ren_a_s && sclk_a_en),   // gate: sclk-domain pulse is held across the enable gap
-    .rdata(tx_fifo_rdata_a), .rempty(tx_fifo_rempty_a)
+    .rdata(tx_fifo_rdata_a), .rempty(tx_fifo_rempty_a),
+    .rhigh(), .rlow()
 );
 
 scc_async_fifo #(.DW(8), .AW(2), .SINGLE_CLOCK(SINGLE_CLOCK)) u_tx_fifo_b (
@@ -1331,27 +1336,30 @@ scc_async_fifo #(.DW(8), .AW(2), .SINGLE_CLOCK(SINGLE_CLOCK)) u_tx_fifo_b (
     .wdata(data_in), .wfull(tx_fifo_wfull_b), .wempty(tx_fifo_wempty_b),
     .rclk(sclk_b), .rrst_n(sreset_n_b & ~rst_b_sclk),
     .ren(tx_fifo_ren_b_s && sclk_b_en),   // gate: sclk-domain pulse is held across the enable gap
-    .rdata(tx_fifo_rdata_b), .rempty(tx_fifo_rempty_b)
+    .rdata(tx_fifo_rdata_b), .rempty(tx_fifo_rempty_b),
+    .rhigh(), .rlow()
 );
 
-scc_async_fifo #(.DW(8), .AW(2), .SINGLE_CLOCK(SINGLE_CLOCK)) u_rx_fifo_a (
+scc_async_fifo #(.DW(8), .AW(6), .SINGLE_CLOCK(SINGLE_CLOCK)) u_rx_fifo_a (
     .wclk(sclk_a), .wrst_n(sreset_n_a & ~rst_a_sclk),
-    .wen(rx_fifo_wen_a_s && !rx_fifo_wfull_a && sclk_a_en),   // gate: one write per byte (else the held pulse fills the 4-deep FIFO -> 4x chars)
+    .wen(rx_fifo_wen_a_s && !rx_fifo_wfull_a && sclk_a_en),   // gate: one write per byte
     .wdata(rx_fifo_wdata_a_s), .wfull(rx_fifo_wfull_a),
     .wempty(/*unused*/),
     .rclk(clk),    .rrst_n(reset_n   & ~rst_a_clk),
     .ren(rx_fifo_ren_a),
-    .rdata(rx_fifo_rdata_a), .rempty(rx_fifo_rempty_a)
+    .rdata(rx_fifo_rdata_a), .rempty(rx_fifo_rempty_a),
+    .rhigh(rx_fifo_rhigh_a), .rlow(rx_fifo_rlow_a)
 );
 
-scc_async_fifo #(.DW(8), .AW(2), .SINGLE_CLOCK(SINGLE_CLOCK)) u_rx_fifo_b (
+scc_async_fifo #(.DW(8), .AW(6), .SINGLE_CLOCK(SINGLE_CLOCK)) u_rx_fifo_b (
     .wclk(sclk_b), .wrst_n(sreset_n_b & ~rst_b_sclk),
-    .wen(rx_fifo_wen_b_s && !rx_fifo_wfull_b && sclk_b_en),   // gate: one write per byte (else the held pulse fills the 4-deep FIFO -> 4x chars)
+    .wen(rx_fifo_wen_b_s && !rx_fifo_wfull_b && sclk_b_en),   // gate: one write per byte
     .wdata(rx_fifo_wdata_b_s), .wfull(rx_fifo_wfull_b),
     .wempty(/*unused*/),
     .rclk(clk),    .rrst_n(reset_n   & ~rst_b_clk),
     .ren(rx_fifo_ren_b),
-    .rdata(rx_fifo_rdata_b), .rempty(rx_fifo_rempty_b)
+    .rdata(rx_fifo_rdata_b), .rempty(rx_fifo_rempty_b),
+    .rhigh(rx_fifo_rhigh_b), .rlow(rx_fifo_rlow_b)
 );
 
 //============================================================================
@@ -1469,19 +1477,32 @@ wire tx_all_sent_b   = tx_fifo_wempty_b & ~tx_active_b_c;
 //============================================================================
 always @(posedge clk or negedge reset_n) begin
     if (!reset_n) begin
-        rts_hold_a <= 1'b0;
-        rts_hold_b <= 1'b0;
+        rts_hold_a         <= 1'b0;
+        rts_hold_b         <= 1'b0;
+        rx_rts_throttled_a <= 1'b0;
+        rx_rts_throttled_b <= 1'b0;
     end else begin
         // Channel A
         if (rst_a_clk)                                   rts_hold_a <= 1'b0;
         else if (wr5_a[1])                               rts_hold_a <= 1'b1;
         else if (!((AUTO_ENABLES_EN != 0) && wr3_a[5]))  rts_hold_a <= 1'b0;
         else if (tx_drained_a_c)                         rts_hold_a <= 1'b0;
+
+        if (rst_a_clk || !((AUTO_ENABLES_EN != 0) && wr3_a[5]) || wr14_a[4] || rx_fifo_rlow_a)
+            rx_rts_throttled_a <= 1'b0;
+        else if (rx_fifo_rhigh_a)
+            rx_rts_throttled_a <= 1'b1;
+
         // Channel B
         if (rst_b_clk)                                   rts_hold_b <= 1'b0;
         else if (wr5_b[1])                               rts_hold_b <= 1'b1;
         else if (!((AUTO_ENABLES_EN != 0) && wr3_b[5]))  rts_hold_b <= 1'b0;
         else if (tx_drained_b_c)                         rts_hold_b <= 1'b0;
+
+        if (rst_b_clk || !((AUTO_ENABLES_EN != 0) && wr3_b[5]) || wr14_b[4] || rx_fifo_rlow_b)
+            rx_rts_throttled_b <= 1'b0;
+        else if (rx_fifo_rhigh_b)
+            rx_rts_throttled_b <= 1'b1;
     end
 end
 
@@ -1958,12 +1979,82 @@ module scc_async_fifo #(
     input  wire            rrst_n,
     input  wire            ren,
     output wire [DW-1:0]   rdata,
-    output wire            rempty
+    output wire            rempty,
+    output wire            rhigh,
+    output wire            rlow
 );
     localparam DEPTH = 1 << AW;
-    reg [DW-1:0] mem [0:DEPTH-1];
 
-    generate if (SINGLE_CLOCK != 0) begin : g_sc
+    generate if (SINGLE_CLOCK != 0 && AW >= 5) begin : g_sc_m10k
+        // Zero-bubble FWFT synchronous M10K FIFO (1 M10K block for 64..1024 B).
+        localparam [AW-1:0] MAX_RAM  = {AW{1'b1}};
+        localparam [AW-1:0] HIGH_RAM = {2'b10, {(AW-2){1'b1}}};
+        localparam [AW-1:0] LOW_RAM  = {2'b00, {(AW-2){1'b1}}};
+
+        (* ramstyle = "M10K" *) reg [DW-1:0] mem [0:DEPTH-1];
+        reg [DW-1:0] mem_q;
+        reg [DW-1:0] head_reg, last_wdata;
+        reg [AW-1:0] wptr, rptr, ram_cnt;
+        reg          head_valid, bypass_q;
+
+        wire          rst_n         = wrst_n & rrst_n;
+        wire          do_write      = wen && !wfull;
+        wire          do_read       = ren && head_valid;
+        wire          write_to_head = do_write && (!head_valid || ((ram_cnt == {AW{1'b0}}) && do_read));
+        wire          do_write_ram  = do_write && !write_to_head;
+        wire          do_read_ram   = do_read && (ram_cnt != {AW{1'b0}});
+        wire [AW-1:0] ram_raddr     = do_read_ram ? (rptr + {{(AW-1){1'b0}}, 1'b1}) : rptr;
+        wire [DW-1:0] ram_head      = bypass_q ? last_wdata : mem_q;
+
+        always @(posedge wclk) begin
+            if (do_write_ram) mem[wptr] <= wdata;
+            mem_q <= mem[ram_raddr];
+        end
+
+        always @(posedge wclk or negedge rst_n) begin
+            if (!rst_n) begin
+                wptr       <= {AW{1'b0}};
+                rptr       <= {AW{1'b0}};
+                ram_cnt    <= {AW{1'b0}};
+                head_valid <= 1'b0;
+                head_reg   <= {DW{1'b0}};
+                last_wdata <= {DW{1'b0}};
+                bypass_q   <= 1'b0;
+            end else begin
+                bypass_q <= do_write_ram && (wptr == ram_raddr);
+                if (do_write_ram) begin
+                    last_wdata <= wdata;
+                    wptr       <= wptr + {{(AW-1){1'b0}}, 1'b1};
+                end
+                if (do_read_ram)
+                    rptr <= rptr + {{(AW-1){1'b0}}, 1'b1};
+
+                case ({do_write_ram, do_read_ram})
+                    2'b10: ram_cnt <= ram_cnt + {{(AW-1){1'b0}}, 1'b1};
+                    2'b01: ram_cnt <= ram_cnt - {{(AW-1){1'b0}}, 1'b1};
+                    default: ;
+                endcase
+
+                if (write_to_head) begin
+                    head_reg   <= wdata;
+                    head_valid <= 1'b1;
+                end else if (do_read_ram) begin
+                    head_reg   <= ram_head;
+                    head_valid <= 1'b1;
+                end else if (do_read) begin
+                    head_valid <= 1'b0;
+                end
+            end
+        end
+
+        assign rempty = ~head_valid;
+        assign wempty = ~head_valid;
+        assign wfull  = head_valid && (ram_cnt == MAX_RAM);
+        assign rdata  = head_reg;
+        assign rhigh  = head_valid && (ram_cnt >= HIGH_RAM);
+        assign rlow   = !head_valid || (ram_cnt <= LOW_RAM);
+    end else if (SINGLE_CLOCK != 0) begin : g_sc
+        reg [DW-1:0] mem [0:DEPTH-1];
         reg  [AW:0] wbin, rbin;
         wire        do_write = wen && !wfull;
         wire        do_read  = ren && !rempty;
@@ -1987,7 +2078,10 @@ module scc_async_fifo #(
         assign wempty = (wbin == rbin);
         assign wfull  = (wbin[AW-1:0] == rbin[AW-1:0]) && (wbin[AW] != rbin[AW]);
         assign rdata  = mem[rbin[AW-1:0]];
+        assign rhigh  = wfull;
+        assign rlow   = rempty;
     end else begin : g_cdc
+        reg [DW-1:0] mem [0:DEPTH-1];
         reg  [AW:0] wbin, wgray;
         reg  [AW:0] rbin, rgray;
         reg  [AW:0] wgray_at_r1, wgray_at_r;
@@ -2050,6 +2144,8 @@ module scc_async_fifo #(
         // Standard async-FIFO full: top 2 Gray bits inverted vs synced read ptr
         assign wfull  = (wgray == {~rgray_at_w[AW:AW-1], rgray_at_w[AW-2:0]});
         assign rdata  = mem[rbin[AW-1:0]];
+        assign rhigh  = wfull;
+        assign rlow   = rempty;
     end endgenerate
 
 endmodule

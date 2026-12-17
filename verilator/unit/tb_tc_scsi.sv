@@ -293,6 +293,18 @@ logic [63:0] unit_size [0:3];           // next_mount_hook: bytes per unit
 logic  [7:0] win_buf [0:511];
 logic  [7:0] win_cmd_buf [0:511];
 int          sd_reads = 0, sd_writes = 0, win_reads = 0;
+int          pf_launches = 0, rd_cache_hits = 0;
+logic        pf_rd_q = 1'b0;
+always @(posedge clk) begin
+	if (reset) pf_rd_q <= 1'b0;
+	else begin
+		pf_rd_q <= scsi.pf_rd;
+		if (scsi.pf_rd && !pf_rd_q) pf_launches++;
+		if (scsi.xst == 6'd7 && scsi.blockcounter != 32'd0 &&
+		    scsi.lba_in_range && scsi.cache_hit)
+			rd_cache_hits++;
+	end
+end
 
 function automatic logic [7:0] pat(input int b, input int k);
 	logic [31:0] v;
@@ -1431,6 +1443,41 @@ initial begin
 	check(sc_csr_save == 32'h0900_0000, $sformatf("WRITE: CSR at dma_stop %08x, want ENABLE|COMPLETE", sc_csr_save));
 	check(sc_next_save == sc_scratch, $sformatf("WRITE: Next at stop %08x, want the scratch start", sc_next_save));
 	read_and_check(100, 2);
+
+	// Dual-bank ping-pong read-ahead & 2-way LRU sector cache verification:
+	// (a) Prior multi-block reads (16 + 3 + 7 + 2 = 28 blocks, 4 commands -> 24
+	//     prefetched trailing blocks) must have launched background prefetches
+	//     and hit in X_RD_SECT without foreground HPS stalls.
+	// (b) Alternating single-block reads of LBA 500 and LBA 600 must both reside
+	//     in the 2-way LRU cache and serve repeat reads with 0 HPS sd_reads.
+	// (c) Writing LBA 500 must invalidate the cache so re-reading fetches fresh data.
+	begin : cache_and_prefetch_chk
+		int r0, h0;
+		$display("ping-pong read-ahead & 2-way LRU sector cache");
+		check(pf_launches >= 24 && rd_cache_hits >= 24,
+		      $sformatf("multi-block read-ahead overlap: pf_launches=%0d hits=%0d (want >=24)",
+		                pf_launches, rd_cache_hits));
+		read_and_check(500, 1);
+		read_and_check(600, 1);
+		r0 = sd_reads;
+		h0 = rd_cache_hits;
+		read_and_check(500, 1);
+		read_and_check(600, 1);
+		check(sd_reads == r0 && (rd_cache_hits - h0) == 2,
+		      $sformatf("2-way LRU cache hit: delta sd_reads=%0d (want 0), delta hits=%0d (want 2)",
+		                sd_reads - r0, rd_cache_hits - h0));
+		for (int i = 0; i < 512; i++) mem_wb(WRBUF + i, 8'(i * 13 + 9));
+		cdb_clear();
+		dv_cdb[0] = 8'h0A; dv_cdb[2] = 8'h01; dv_cdb[3] = 8'hF4; dv_cdb[4] = 8'd1; // LBA 500
+		dv_len = 32'd512; dv_addr = WRBUF; dv_dir = 8'd0;
+		sd_command(ok);
+		check(ok, "WRITE(6) LBA 500 completed");
+		r0 = sd_reads;
+		read_and_check(500, 1);
+		check((sd_reads - r0) == 1,
+		      $sformatf("WRITE invalidated cached LBA 500: delta sd_reads=%0d (want 1)",
+		                sd_reads - r0));
+	end
 
 	//------------------------------------------------------------
 	// the full INQUIRY scan over targets 0..6 (n = 1: only one disk)
