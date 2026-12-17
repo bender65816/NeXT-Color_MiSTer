@@ -4,7 +4,7 @@ Ready-to-run NeXTstation Turbo Color FPGA bitstream, paired `Main_MiSTer` ARM bi
 
 ## Installation on MiSTer SD Card
 
-1. **Core bitstream**: Copy `NeXT-Color-bender-beta_20261215.rbf` to `/media/fat/_Computer/` (or `/media/fat/_Test/`). It appears in the MiSTer menu as **`NeXT-Color-bender-beta`** alongside any existing `NeXT-Color` core and shares `/media/fat/games/NeXT-Color/`.
+1. **Core bitstream**: Copy `NeXT-Color-bender-beta_20261216.rbf` to `/media/fat/_Computer/` (or `/media/fat/_Test/`). It appears in the MiSTer menu as **`NeXT-Color-bender-beta`** alongside any existing `NeXT-Color` core and shares `/media/fat/games/NeXT-Color/`.
 2. **Paired `MiSTer` binary** *(includes `Main_MiSTer` PRs #1461, #1462, and #1463, all now merged in `MiSTer-devel/Main_MiSTer`; needed only until the next official MiSTer binary release rolls out)*: Back up `/media/fat/MiSTer`, copy `releases/MiSTer` to `/media/fat/MiSTer`, and reboot MiSTer.
 3. **Boot ROM**: Copy `releases/boot0.rom` (NeXTstation Turbo Rev 3.3 v74) to `/media/fat/games/NeXT-Color/boot0.rom`.
 
@@ -18,12 +18,17 @@ Ready-to-run NeXTstation Turbo Color FPGA bitstream, paired `Main_MiSTer` ARM bi
 - **Persistent MCCS1850 NVRAM**: Mountable 64-byte `.nvr` image on SD slot 6 (`Advanced > NVRAM` + `Save NVRAM` / `Load NVRAM`) with magic-nibble + 16-bit one's-complement checksum validation and 1 s debounced auto-save.
 - **64-Bit DDR3 VRAM Write Coalescing & Full 528-Entry Bt463 RAMDAC**: Coalesces consecutive 32-bit VRAM stores into 64-bit DDR3 QWORD writes (-83% active scan-out write stall overhead) and implements all 528 Bt463 palette entries, 4 cursor colors, 3-byte auto-incrementing `ISR`/`OSR`, and 16 window-type registers.
 - **16-Entry KMS Keyboard FIFO & AT&T 7213 Multicast/RX Deferral**: Prevents dropped keystrokes or `KM_OVERRUN` under rapid typing and adds IEEE 802.3 multicast filtering, `!brx_ready` frame deferral, 50 us RX polling, and unified 64-bit DDR staging.
-- **Cyclone V Area & Timing Reclamation**: 4-port AP68040 AG regfile, bypass-free Port-A D-cache tag M10Ks, binary cold DMU return FSMs, single-AGU/7-MLAB-stack/epoch-`u_pstore` DSP56001, `SINGLE_CLOCK` Z8530 SCC, shared 1-channel `next_sound_output` (-8 DSPs), 1-byte-lane `next_floppy` serializer, and dual-bank M10K TDMA `Start`/`Stop` pointers — fitting all new hardware in **39,951 / 41,910 ALMs (95.3%, -1,370 ALMs vs upstream)** at `52 / 26 / 78 MHz` (`SEED 5`) with **0.000 TNS** (`+0.211 ns` HDMI setup, `+1.605 ns` `clk_cpu`, `+1.463 ns` `clk_ram`, `+1.025 ns` `clk_sys`, `+0.229 ns` worst hold).
+- **56 MHz CPU / 28 MHz System / 84 MHz +90-deg Phase-Shifted SDRAM**: 4th PLL output (`outclk_3` at `+2.98 ns`) driving `SDRAM_CLK` via `altddio_out` with 4-corner timing closure (`SEED 3`, **0.000 TNS** across all 4 corners).
+- **Authentic Brooktree Bt463 RAMDAC Scan-Out Pipeline**: Multi-lane bus serializer, dual-clock `528 x 24` palette RAMs, `16 x 24` Window Type Table, read/blink plane masks, overlay plane colors, and hardware cursor priority in a 2-stage `100 MHz` `clk_vid` pipeline (`+1.474 ns` setup slack).
+- **DSP56001 44.1 kHz SSI Digital Audio & 3-Way Stereo Mixer**: Full 16-bit `CRA`/`CRB`, `8/12/16/24`-bit word lengths, `SHFD`, `SSISR`, all 4 SSI interrupt vectors (`P:$000C..$0012` including `ROE`/`TUE` exception vectors), wideband `44.1 kHz` ADC input tap, 3-way saturating stereo mixer (`KMS` + `CDDA` + `DSP SSI`), and phase-accumulated `44.1 -> 48 kHz` linear audio interpolator.
+- **Online Virtual NeXT 400/300 DPI Laser Printer (`$0200F000` + `C_PRINTER` TDMA)**: Full `"COPY. NeXT 1987"` identification, Canon serial status responder (`Letter` / `A4` / `Off` OSD cassette selection), and `C_PRINTER` raster DMA page pacing for end-to-end NeXTSTEP `np0` / `npd` / `lpr` Display PostScript printing.
+- **Bus, Timer, SCC, Ethernet, Storage & NVRAM Accuracy**: 68040 `RESET` instruction peripheral warm-reset, live decrementing Hardclock + CSR-write IRQ clear, sub-longword device bus errors, Z8530 `10 MHz` clock mux + `RR1[6]` framing error + BRG zero-count + `UART_RTS/CTS/DTR/DSR`, AT&T 7213 `!EN_EOP` TX scatter-gather + IEEE 802.3 FCS CRC-32, 53C90 bus-reset CDDA stop + `READ/WRITE(12)`, 82077AA `MT=1` multi-track rollover + runtime `fdform`, unified `16 x 21` M10K KMS event FIFO + `$C7` `ASNDOUT`, OSD `Boot display` (`Graphical` / `Verbose`), and ROM-MAC seeded default NVRAM with automatic blank `.nvr` save.
+- **Cyclone V Area & Timing Fit**: Fits all NeXTstation Turbo Color peripherals in **41,403 / 41,910 ALMs (98.8%)** and **469 / 553 M10Ks (84.8%)** at `56 / 28 / 84 MHz` (`SEED 3`) with **0.000 TNS** (`+0.238 ns` HDMI setup, `+0.313 ns` `clk_cpu`, `+1.664 ns` `clk_ram`, `+0.873 ns` `clk_sys`, `+1.474 ns` `clk_vid`, `+0.037 ns` worst hold).
 
 ## Checksums
 
 | File | Size | MD5 | SHA-256 |
 | --- | --- | --- | --- |
-| `NeXT-Color-bender-beta_20261215.rbf` | 4,497,348 B | `02142f92a2508cf6dad4f8e35c284475` | `07dd835f59716dcb906993bcf0f2256edd0301d8d723312cb61b52fdb7dad0d7` |
+| `NeXT-Color-bender-beta_20261216.rbf` | 4,552,864 B | `cb31396589c0b52ffc9a655a14c27bfa` | `7e7d46e47422451d963c49539cc196ca020c67b6400e17735baff143b8ce6ca3` |
 | `MiSTer` (`Main_MiSTer` #1461–#1463) | 1,481,528 B | `119468f883755c3d3a9982922c5e3e12` | `d290d66977699b466602caee30bfdbb513e158686be1e6365f1424aca7507274` |
 | `boot0.rom` (Rev 3.3 v74) | 131,072 B | `dadf3fb6b6b18b2d325eb42b61d83175` | `d6d1bb6ec22eb7e8b5ce847012e46d026fea8088bade3a997f59076b86ae4ba2` |
