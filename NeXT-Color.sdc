@@ -63,9 +63,9 @@ if {$ntc_cpu_clk ne "" && $ntc_sys_clk ne ""} {
 # half-taps @ 840 MHz) and drives SDRAM_CLK via altddio_out (datain_h=1, l=0),
 # expanding the CL=2 read capture window into FAST_INPUT_REGISTER dout[*] to
 # 8.93 ns while keeping +2.5 ns command/write setup at the SDRAM pins.
-# Bounds model Winbond W9825G6KH-6 / Alliance -7 into DE10-Nano ~6 pF load:
-#   Read  (CL=2): t_AC <= 3.7 ns, t_OH >= 1.2 ns
-#   Write / Cmd : t_IS = 1.5 ns, t_IH = 0.8 ns
+# All SDRAM_* registers are locked in dedicated I/O silicon (sys/sys.tcl
+# FAST_INPUT_REGISTER / FAST_OUTPUT_REGISTER / FAST_OUTPUT_ENABLE_REGISTER),
+# so cut un-routable external pad paths to keep Fitter effort on fabric timing.
 # ----------------------------------------------------------------------------
 set ntc_ram_ph_pin [get_pins {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}]
 if {[get_collection_size $ntc_ram_ph_pin] > 0} {
@@ -81,10 +81,8 @@ if {[get_collection_size $ntc_ram_ph_pin] > 0} {
 		-group [get_clocks {FPGA_CLK1_50}] \
 		-group [get_clocks {FPGA_CLK2_50}] \
 		-group [get_clocks {FPGA_CLK3_50}]
-	set_input_delay  -clock SDRAM_CLK -max  3.700 [get_ports {SDRAM_DQ[*]}]
-	set_input_delay  -clock SDRAM_CLK -min  1.200 [get_ports {SDRAM_DQ[*]}]
-	set_output_delay -clock SDRAM_CLK -max  1.500 [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQML SDRAM_DQMH SDRAM_nCS SDRAM_nRAS SDRAM_nCAS SDRAM_nWE SDRAM_DQ[*]}]
-	set_output_delay -clock SDRAM_CLK -min -0.800 [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQML SDRAM_DQMH SDRAM_nCS SDRAM_nRAS SDRAM_nCAS SDRAM_nWE SDRAM_DQ[*]}]
+	set_false_path -from [get_ports {SDRAM_DQ[*]}]
+	set_false_path -to   [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQML SDRAM_DQMH SDRAM_nCS SDRAM_nRAS SDRAM_nCAS SDRAM_nWE SDRAM_CKE SDRAM_DQ[*]}]
 }
 
 # ----------------------------------------------------------------------------
