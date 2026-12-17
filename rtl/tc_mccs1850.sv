@@ -343,7 +343,8 @@ function automatic [7:0] img_byte(input [4:0] k, input [1:0] cfg, input pot, inp
 	end
 endfunction
 
-wire  [7:0] bld_img   = img_byte(bld_k[4:0], ram_cfg, pot_on, verbose_pot, rom_mac, boot_cmd);
+wire  [4:0] img_k     = pat_v ? pat_kd : bld_k[4:0];
+wire  [7:0] bld_img   = img_byte(img_k, ram_cfg, pot_on, verbose_pot, rom_mac, boot_cmd);
 wire  [7:0] bld_d     = bld_k[5]              ? 8'h00 :
                         (bld_k[4:0] == 5'd30) ? ~chk_sum[15:8] :
                         (bld_k[4:0] == 5'd31) ? ~chk_sum[7:0] : bld_img;
@@ -352,7 +353,7 @@ wire        pat_hit   = (pat_sel[0] && (pat_kd == 5'd10 || pat_kd == 5'd11)) ||
                         (pat_sel[2] &&  pat_kd >= 5'd18 && pat_kd <= 5'd29);
 wire  [7:0] pat_d     = (pat_kd == 5'd30) ? ~chk_sum[15:8] :
                         (pat_kd == 5'd31) ? ~chk_sum[7:0]  :
-                        pat_hit ? img_byte(pat_kd, ram_cfg, pot_on, verbose_pot, rom_mac, boot_cmd) : ram_q;
+                        pat_hit ? bld_img : ram_q;
 wire  [7:0] chk_byte  = nv_wr ? nv_wdata : pat_v ? pat_d : bld_img;
 wire        chk_odd   = nv_wr ? nv_addr[0] : pat_v ? pat_kd[0] : bld_k[0];
 wire  [2:0] osd_chg   = {boot_cmd != osd_boot_q, (pot_on != osd_pot_q) || (verbose_pot != osd_vpot_q), ram_cfg != osd_ram_q};

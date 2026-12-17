@@ -183,7 +183,7 @@ reg        brg_out_a, brg_out_b;
 reg        brg_out_a_d, brg_out_b_d;
 
 // Serial TX state machines
-reg [3:0]  tx_state_a, tx_state_b;
+(* syn_encoding = "user" *) reg [3:0]  tx_state_a, tx_state_b;
 reg [7:0]  tx_shift_a, tx_shift_b;
 reg [3:0]  tx_bit_cnt_a, tx_bit_cnt_b;
 reg [5:0]  tx_sample_cnt_a, tx_sample_cnt_b;  // clock-mode timing counters (x1/16/32/64)
@@ -193,7 +193,7 @@ reg        tx_underrun_a, tx_underrun_b;       // placeholder, unused (kept for 
 reg        tx_byte_grab_toggle_a, tx_byte_grab_toggle_b; // TX int trigger pulse to clk
 
 // Serial RX state machines
-reg [3:0]  rx_state_a, rx_state_b;
+(* syn_encoding = "user" *) reg [3:0]  rx_state_a, rx_state_b;
 reg [7:0]  rx_shift_a, rx_shift_b;
 reg [3:0]  rx_bit_cnt_a, rx_bit_cnt_b;
 reg [5:0]  rx_sample_cnt_a, rx_sample_cnt_b;  // clock-mode timing counters (x1/16/32/64)

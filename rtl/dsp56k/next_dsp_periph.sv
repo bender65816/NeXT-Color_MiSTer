@@ -291,6 +291,29 @@ module next_dsp_periph #(
     assign dma_dout = host_byte(dma_addr);
     assign dma_mode = icr[6:5];
 
+    wire dma_w0 = dma_stb && dma_we && (dma_addr == 3'd0);
+    wire dma_w1 = dma_stb && dma_we && (dma_addr == 3'd1);
+    wire dma_w3 = dma_stb && dma_we && (dma_addr == 3'd3);
+    wire dma_w5 = dma_stb && dma_we && (dma_addr == 3'd5);
+    wire dma_w6 = dma_stb && dma_we && (dma_addr == 3'd6);
+    wire dma_w7 = dma_stb && dma_we && (dma_addr == 3'd7);
+    wire dma_r7 = dma_stb && !dma_we && (dma_addr == 3'd7);
+
+    wire hw_we0 = (bus_stb && bus_we && !bus_addr2 && bus_be[3]) || dma_w0;
+    wire hw_we1 = (bus_stb && bus_we && !bus_addr2 && bus_be[2]) || dma_w1;
+    wire hw_we3 = (bus_stb && bus_we && !bus_addr2 && bus_be[0]) || dma_w3;
+    wire hw_we5 = (bus_stb && bus_we &&  bus_addr2 && bus_be[2]) || dma_w5;
+    wire hw_we6 = (bus_stb && bus_we &&  bus_addr2 && bus_be[1]) || dma_w6;
+    wire hw_we7 = (bus_stb && bus_we &&  bus_addr2 && bus_be[0]) || dma_w7;
+    wire hw_rd7 = (bus_stb && !bus_we && bus_addr2 && bus_be[0]) || dma_r7;
+
+    wire [7:0] hw_d0 = dma_w0 ? dma_din : bus_din[31:24];
+    wire [7:0] hw_d1 = dma_w1 ? dma_din : bus_din[23:16];
+    wire [7:0] hw_d3 = dma_w3 ? dma_din : bus_din[7:0];
+    wire [7:0] hw_d5 = dma_w5 ? dma_din : bus_din[23:16];
+    wire [7:0] hw_d6 = dma_w6 ? dma_din : bus_din[15:8];
+    wire [7:0] hw_d7 = dma_w7 ? dma_din : bus_din[7:0];
+
     // ------------------------------------------------------------------
     // sequential behaviour, written as Hatari's functions on working copies
     // ------------------------------------------------------------------
@@ -571,9 +594,10 @@ module next_dsp_periph #(
         // ---------------- RESET instruction (dsp_reset) ----------------
         if (soft_reset) begin
             v_ipr = 24'd0;
-            v_hcr = 5'd0; v_isr[4:3] = 2'b00;
-            write_host(3'd0, 8'h00);
-            write_host(3'd1, 8'h12);
+            v_hcr = 5'd0;
+            v_icr = 8'h00;
+            v_cvr = 8'h12;
+            v_hsr[4:2] = 3'b000;
             v_isr = 8'h06;
             v_ivr = 8'h0f;
             v_cra = 16'd0;
@@ -584,26 +608,14 @@ module next_dsp_periph #(
             v_ssr = 24'h000003;
         end
 
-        // ---------------- 68040 bus access, bytes in address order ----------------
-        if (bus_stb) begin
-            if (bus_we) begin
-                if (bus_be[3]) write_host({bus_addr2, 2'd0}, bus_din[31:24]);
-                if (bus_be[2]) write_host({bus_addr2, 2'd1}, bus_din[23:16]);
-                if (bus_be[1]) write_host({bus_addr2, 2'd2}, bus_din[15:8]);
-                if (bus_be[0]) write_host({bus_addr2, 2'd3}, bus_din[7:0]);
-            end else begin
-                if (bus_be[3]) read_host({bus_addr2, 2'd0});
-                if (bus_be[2]) read_host({bus_addr2, 2'd1});
-                if (bus_be[1]) read_host({bus_addr2, 2'd2});
-                if (bus_be[0]) read_host({bus_addr2, 2'd3});
-            end
-        end
-
-        // ---------------- DMA byte (DSP_HandleDMA) ----------------
-        if (dma_stb) begin
-            if (dma_we) write_host(dma_addr, dma_din);
-            else read_host(dma_addr);
-        end
+        // ---------------- 68040 bus & DMA byte host accesses (single eval per reg) ----------------
+        if (hw_we0) write_host(3'd0, hw_d0);
+        if (hw_we1) write_host(3'd1, hw_d1);
+        if (hw_we3) write_host(3'd3, hw_d3);
+        if (hw_we5) write_host(3'd5, hw_d5);
+        if (hw_we6) write_host(3'd6, hw_d6);
+        if (hw_we7) write_host(3'd7, hw_d7);
+        if (hw_rd7) read_host(3'd7);
 
     end
 

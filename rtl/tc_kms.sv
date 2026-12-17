@@ -387,15 +387,17 @@ end
 reg        key_lat_tgl;
 reg  [9:0] key_lat;
 reg  [6:0] kc_rom_q;
+// Keep kc_rom_q in a dedicated reset-free clocked process so Quartus 17 infers
+// an M10K ROM instead of rejecting synchronous read with reset (Info 276007).
+always_ff @(posedge clk) kc_rom_q <= keymap_rom[ps2_key[8:0]];
+
 always_ff @(posedge clk) begin
 	if (reset) begin
 		key_lat_tgl <= ps2_key[10];
 		key_lat     <= 10'd0;
-		kc_rom_q    <= 7'd0;
 	end else begin
 		key_lat_tgl <= ps2_key[10];
 		key_lat     <= ps2_key[9:0];
-		kc_rom_q    <= keymap_rom[ps2_key[8:0]];
 	end
 end
 
