@@ -1989,22 +1989,22 @@ always_ff @(posedge clk) begin
 				wb_exc_addr <= ex_faddr;
 				wb_exc_ssw  <= ex_fssw;
 			end
-			else if (ex_xvec == 8'd0 && ex_odd) begin
+			else if (ex_odd) begin
 				wb_exc      <= 8'd3;
 				wb_exc_addr <= {ex_otgt[31:1], 1'b0};
 				wb_exc_ssw  <= 16'd0;
 			end
-			else if (ex_is_fp && ex_xvec != 8'd0) begin
-				// FPU exceptions bring their frame format, PC and address
-				wb_exc      <= ex_xvec;
-				wb_exc_addr <= fp_xaddr;
-				wb_exc_ssw  <= 16'd0;
-			end
 			else begin
 				wb_exc      <= ex_xvec;
-				wb_exc_addr <= ex_u.pc;
+				wb_exc_addr <= ex_is_fp ? fp_xaddr : ex_u.pc;
 				wb_exc_ssw  <= 16'd0;
 			end
+			// synthesis translate_off
+			if (ex_exc0 && !ex_fault && ex_odd && ex_xvec != 8'd0) begin
+				$display("FAIL: be: ex_odd and ex_xvec=%0d simultaneously active", ex_xvec);
+				$finish;
+			end
+			// synthesis translate_on
 			wb_exc_pcv <= ex_exc0 && !ex_fault && ex_xvec == 8'd0 && ex_odd;
 			wb_exc_pc  <= ex_odd_pc;
 			wb_exc_fmtv <= 1'b0;
