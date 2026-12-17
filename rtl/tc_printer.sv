@@ -273,6 +273,10 @@ always @* begin
 		v_lp_req   = 1'b0;
 		v_word_tmr = WT_LOAD;
 		v_undr_tmr = UT_LOAD;
+	end else if (v_lp_req && !lp_avail) begin
+		// Channel disabled/reset or faulted before grant: drop pending request
+		// so underrun detection or subsequent re-enable is not wedged.
+		v_lp_req   = 1'b0;
 	end else if (v_xfer_en && v_tx_en) begin
 		if (v_word_tmr != {WT_W{1'b0}}) begin
 			v_word_tmr = v_word_tmr - {{(WT_W-1){1'b0}}, 1'b1};

@@ -74,7 +74,7 @@ tc_tdma dma (
 	.et_req(1'b0), .et_ack(), .et_rdata(), .et_n(), .et_err(), .et_enable(),
 	.et_room(), .et_eop(), .et_done(1'b0),
 	.er_req(1'b0), .er_wdata(32'd0), .er_n(3'd0), .er_ack(), .er_err(), .er_enable(),
-	.er_room(), .er_eof(1'b0), .er_full(1'b0), .er_nibble(),
+	.er_room(), .er_eof(1'b0), .er_full(1'b0), .er_nibble(), .er_unarmed(),
 	.so_req(1'b0), .so_ack(), .so_rdata(), .so_avail(),
 	.si_req(1'b0), .si_wdata(32'd0), .si_eval(1'b0), .si_ack(), .si_blkend(), .si_avail(),
 	.lp_req(lp_req), .lp_ack(lp_ack), .lp_rdata(lp_rdata), .lp_avail(lp_avail),

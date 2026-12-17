@@ -45,13 +45,18 @@ wire  [63:0] m_wdata;
 logic [63:0] m_rdata = 64'd0;
 logic        m_ack = 1'b0;
 
+logic  [1:0] guest_rx_mode = 2'b00;
+logic        guest_mac_valid = 1'b1;
+logic        guest_mac_stb = 1'b0;
+
 next_enet_bridge #(.CLK_HZ(10000000)) dut (
 	.clk(clk), .reset(reset), .enable(enable), .net_mode(net_mode),
 	.btx_req(btx_req), .btx_len(btx_len), .btx_addr(btx_addr), .btx_rd(btx_rd),
 	.btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
 	.brx_data(brx_data), .brx_ready(brx_ready),
-	.guest_mac(MAC),
+	.guest_mac(MAC), .guest_rx_mode(guest_rx_mode),
+	.guest_mac_valid(guest_mac_valid), .guest_mac_stb(guest_mac_stb),
 	.m_req(m_req), .m_we(m_we), .m_addr(m_addr), .m_wdata(m_wdata),
 	.m_rdata(m_rdata), .m_ack(m_ack)
 );
@@ -149,6 +154,14 @@ initial begin : test
 	end
 	btx_req = 1'b0;
 	check(nd == 1, $sformatf("None: a transmit completes once (%0d)", nd));
+
+	// Dynamic guest_rx_mode + guest_mac_stb update publishes A_MAC[57:56]
+	run_reset(3'd0);
+	@(negedge clk); guest_rx_mode = 2'b11; guest_mac_stb = 1'b1;
+	@(negedge clk); guest_mac_stb = 1'b0;
+	repeat (50) @(negedge clk);
+	check(mb[4] == {1'b1, 5'd0, 2'b11, 8'd0, MAC},
+	      $sformatf("guest_rx_mode republishes A_MAC %016x", mb[4]));
 
 	if (errors == 0)
 		$display("PASS: tb_next_enet_bridge (%0d checks)", checks);

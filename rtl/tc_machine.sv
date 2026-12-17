@@ -648,6 +648,7 @@ wire        er_req, er_ack, er_err, er_enable, er_room, er_eof, er_full;   // ..
 wire [31:0] er_wdata;
 wire  [2:0] er_n;
 wire  [3:0] er_nibble;
+wire        er_unarmed;
 
 tc_tdma dma (
 	.clk(clk), .reset(dev_rst),
@@ -664,7 +665,7 @@ tc_tdma dma (
 	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
-	.er_nibble(er_nibble),
+	.er_nibble(er_nibble), .er_unarmed(er_unarmed),
 	.so_req(so_req), .so_ack(so_ack), .so_rdata(so_rdata), .so_avail(so_avail),
 	.si_req(si_req), .si_wdata(si_wdata), .si_eval(si_eval),
 	.si_ack(si_ack), .si_blkend(si_blkend), .si_avail(si_avail),
@@ -737,13 +738,16 @@ wire        brx_start, brx_valid, brx_ready;
 wire [10:0] brx_len;
 wire  [7:0] brx_data;
 wire [47:0] enet_mac;
+wire  [1:0] enet_rx_mode;
+wire        enet_mac_valid, enet_mac_stb;
 next_enet_bridge #(.CLK_HZ(CLK_HZ)) enet_bridge (
 	.clk(clk), .reset(dev_rst), .enable(enet_connected), .net_mode(enet_mode),
 	.btx_req(btx_req), .btx_len(btx_len), .btx_addr(btx_addr), .btx_rd(btx_rd),
 	.btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
 	.brx_data(brx_data), .brx_ready(brx_ready),
-	.guest_mac(enet_mac),
+	.guest_mac(enet_mac), .guest_rx_mode(enet_rx_mode),
+	.guest_mac_valid(enet_mac_valid), .guest_mac_stb(enet_mac_stb),
 	.m_req(br_m_req), .m_we(br_m_we), .m_addr(br_m_addr), .m_wdata(br_m_wdata),
 	.m_rdata(enet_m_rdata), .m_ack(br_m_ack)
 );
@@ -757,14 +761,15 @@ tc_enet enet (
 	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
 	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
-	.er_nibble(er_nibble),
+	.er_nibble(er_nibble), .er_unarmed(er_unarmed),
 	.int_en_tx(int_en_tx), .int_en_rx(int_en_rx),
 	.connected(enet_connected),
 	.btx_req(btx_req), .btx_len(btx_len), .btx_addr(btx_addr), .btx_rd(btx_rd),
 	.btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
 	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid),
 	.brx_data(brx_data), .brx_ready(brx_ready),
-	.guest_mac(enet_mac)
+	.guest_mac(enet_mac), .guest_rx_mode(enet_rx_mode),
+	.guest_mac_valid(enet_mac_valid), .guest_mac_stb(enet_mac_stb)
 );
 
 // DSP56001 (Previous ioMemTabTurbo.c:130-137): rtl/tc_dsp56k.sv, in the FPGA
@@ -874,24 +879,6 @@ wire  [3:0] fc_mask     = 4'b1000 >> fc_lane;
 wire  [3:0] fc_next_rem = fc_rem & ~fc_mask;
 wire        fc_lo       = fc_lane[1];
 
-// next_floppy takes a mount only outside its reset (its medium block is the
-// else-branch of `if (reset)`), and a mount can arrive while the machine is
-// held there -- the sim mounts inside the reset window, as Main does at core
-// start, and OSD/KMS resets hold dev_rst.  Latch the mount with its size and
-// write protect (img_size/img_readonly are shared with the SCSI slots) and
-// hand it over on the first clock out of reset; tc_scsi likewise keeps its
-// mount state outside the reset.
-reg         fm_pend;
-reg  [31:0] fm_size;              // the drive takes images up to 2.88 MB
-reg         fm_ro;
-always @(posedge clk) begin
-	if (fimg_mounted) begin
-		fm_pend <= 1'b1; fm_size <= img_size[31:0]; fm_ro <= img_readonly;
-	end
-	else if (!dev_rst) fm_pend <= 1'b0;
-end
-wire        fm_go = fm_pend && !dev_rst;
-
 next_floppy #(.CLK_HZ(CLK_HZ), .RSV3(8'h03), .RSV6(8'hC0)) floppy (
 	.clk(clk), .reset(dev_rst),
 	.sel(fc_rem != 4'b0000), .addr({io_addr[3:2], fc_lo, 1'b0}), .we(io_we),
@@ -902,7 +889,7 @@ next_floppy #(.CLK_HZ(CLK_HZ), .RSV3(8'h03), .RSV6(8'hC0)) floppy (
 	.mo_gpo(1'b0),                // no optical drive on a NeXTstation
 	.buf_addr(flp_addr), .buf_we(flp_bwe), .buf_wdata(flp_bwdata), .buf_q(flp_bq),
 	.buf_len(flp_len), .dma_req(flp_req), .dma_wr(flp_wr), .dma_done(flp_done),
-	.img_mounted({1'b0, fm_go}), .img_readonly(fm_ro), .img_size({32'd0, fm_size}),
+	.img_mounted({1'b0, fimg_mounted}), .img_readonly(img_readonly), .img_size(img_size),
 	.sd_unit(), .sd_lba(fsd_lba), .sd_rd(fsd_rd), .sd_wr(fsd_wr), .sd_ack(fsd_ack),
 	.sd_buff_addr(sd_buff_addr[8:0]), .sd_buff_dout(sd_buff_dout),
 	.sd_buff_din(fsd_buff_din), .sd_buff_wr(sd_buff_wr)

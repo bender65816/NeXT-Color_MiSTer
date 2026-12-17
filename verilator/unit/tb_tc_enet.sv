@@ -30,7 +30,7 @@ reg  [31:0] m_rdata = 32'd0;
 wire        et_req, et_ack, et_err, et_enable, et_room, et_eop, et_done;
 wire [31:0] et_rdata;
 wire  [2:0] et_n;
-wire        er_req, er_ack, er_err, er_enable, er_room, er_eof, er_full;
+wire        er_req, er_ack, er_err, er_enable, er_room, er_eof, er_full, er_unarmed;
 wire [31:0] er_wdata;
 wire  [2:0] er_n;
 wire  [3:0] er_nibble;
@@ -40,7 +40,13 @@ wire [10:0] btx_len;
 reg  [10:0] btx_addr = 11'd0;
 reg         btx_rd = 1'b0, btx_done = 1'b0;
 wire  [7:0] btx_q;
+reg         brx_start = 1'b0, brx_valid = 1'b0;
+reg  [10:0] brx_len = 11'd0;
+reg   [7:0] brx_data = 8'd0;
+wire        brx_ready;
 wire [47:0] guest_mac;
+wire  [1:0] guest_rx_mode;
+wire        guest_mac_valid, guest_mac_stb;
 
 reg  [7:0] mem [0:4095];
 integer mi;
@@ -73,7 +79,8 @@ tc_tdma u_dma (
 	.et_req(et_req), .et_ack(et_ack), .et_rdata(et_rdata), .et_n(et_n), .et_err(et_err),
 	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
-	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full), .er_nibble(er_nibble),
+	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
+	.er_nibble(er_nibble), .er_unarmed(er_unarmed),
 	.so_req(1'b0), .so_ack(), .so_rdata(), .so_avail(),
 	.si_req(1'b0), .si_wdata(32'd0), .si_eval(1'b0), .si_ack(), .si_blkend(), .si_avail(),
 	.lp_req(1'b0), .lp_ack(), .lp_rdata(), .lp_avail(),
@@ -89,13 +96,16 @@ tc_enet u_enet (
 	.et_req(et_req), .et_ack(et_ack), .et_rdata(et_rdata), .et_n(et_n), .et_err(et_err),
 	.et_enable(et_enable), .et_room(et_room), .et_eop(et_eop), .et_done(et_done),
 	.er_req(er_req), .er_wdata(er_wdata), .er_n(er_n), .er_ack(er_ack), .er_err(er_err),
-	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full), .er_nibble(er_nibble),
+	.er_enable(er_enable), .er_room(er_room), .er_eof(er_eof), .er_full(er_full),
+	.er_nibble(er_nibble), .er_unarmed(er_unarmed),
 	.int_en_tx(int_en_tx), .int_en_rx(int_en_rx),
 	.connected(1'b1),
 	.btx_req(btx_req), .btx_len(btx_len), .btx_addr(btx_addr), .btx_rd(btx_rd),
 	.btx_q(btx_q), .btx_ack(btx_ack), .btx_done(btx_done),
-	.brx_start(1'b0), .brx_len(11'd0), .brx_valid(1'b0), .brx_data(8'd0), .brx_ready(),
-	.guest_mac(guest_mac)
+	.brx_start(brx_start), .brx_len(brx_len), .brx_valid(brx_valid), .brx_data(brx_data),
+	.brx_ready(brx_ready),
+	.guest_mac(guest_mac), .guest_rx_mode(guest_rx_mode),
+	.guest_mac_valid(guest_mac_valid), .guest_mac_stb(guest_mac_stb)
 );
 
 int checks = 0, errors = 0;
@@ -239,6 +249,93 @@ initial begin : main
 	en_rd8(4'h0, b, err);
 	check(int_en_rx && (b[7] == 1'b1),
 	      "Turbo single-buffer !EN_EOP & !SUPDATE TX completes with TX_READY");
+
+	// Check 8: 3-mbuf TX chain (Mbuf 1 !EOP + Mbuf 2 !EOP via SUPDATE + Mbuf 3 EOP chained by delayed ISR)
+	//          AND 60-byte wire TX runt zero-padding + guest_mac_valid / guest_rx_mode
+	check(guest_mac_valid && (guest_rx_mode == 2'b10), "guest_mac_valid and guest_rx_mode published");
+	en_wr8(4'h0, 8'hBE);
+	en_wr8(4'h2, 8'hDF);
+	en_wr8(4'h4, 8'h84);                         // TX_ENABLE | TPE (on_wire = 1, loopback = 0)
+	for (k = 0; k < 16; k++) mem['h300 + k] = 8'hA0 + k[7:0];
+	dma_wr32(17'h00110, 32'h0010_0000);          // EN_TX RESET
+	dma_wr32(17'h04110, 32'h0400_0100);          // Mbuf 1: 14B (!EOP)
+	dma_wr32(17'h04114, 32'h0400_010E);
+	dma_wr32(17'h04118, 32'h0400_0202);          // Mbuf 2: 12B (!EOP)
+	dma_wr32(17'h0411C, 32'h0400_020E);
+	dma_wr32(17'h00110, 32'h0003_0000);          // ENABLE | SUPDATE
+	// Simulate 68040 ISR latency (~80 clocks after Mbuf 2 finishes) before chaining Mbuf 3 (16B, EOP=1 -> 42B total)
+	repeat (140) @(posedge clk);
+	check(!btx_req, "3-mbuf TX waits for ISR instead of prematurely sending 2-mbuf fragment");
+	dma_wr32(17'h04110, 32'h0400_0300);          // Mbuf 3: 16B (EOP=1) -> total 42B runt!
+	dma_wr32(17'h04114, 32'h8400_0310);
+	dma_wr32(17'h00110, 32'h0009_0000);          // SETENABLE | CLRCOMPLETE
+	k = 0;
+	while (!btx_req && k < 500) begin @(posedge clk); k++; end
+	check(btx_req && (btx_len == 11'd60), $sformatf("3-mbuf 42B wire TX padded to 60B (got len=%0d)", btx_len));
+	ok = 1'b1;
+	for (k = 0; k < 60; k++) begin
+		@(posedge clk); btx_addr <= k[10:0]; btx_rd <= 1'b1;
+		@(posedge clk); btx_rd <= 1'b0;
+		while (!btx_ack) @(posedge clk);
+		if (k < 14  && btx_q !== mem['h100 + k]) ok = 1'b0;
+		if (k >= 14 && k < 26 && btx_q !== mem['h202 + (k - 14)]) ok = 1'b0;
+		if (k >= 26 && k < 42 && btx_q !== mem['h300 + (k - 26)]) ok = 1'b0;
+		if (k >= 42 && btx_q !== 8'h00) ok = 1'b0;
+	end
+	@(posedge clk); btx_done <= 1'b1;
+	@(posedge clk); btx_done <= 1'b0;
+	repeat (2) @(posedge clk);
+	check(ok, "3-mbuf 42B payload + 18 zero-pad bytes streamed cleanly to wire bridge");
+
+	// Check 9: External wire <60B short packet sets RX_SHORT_PKT (0x08) when !rx_mode[3]
+	en_wr8(4'h2, 8'hDF);
+	while (!brx_ready) @(posedge clk);
+	@(posedge clk); brx_start <= 1'b1; brx_len <= 11'd42;
+	@(posedge clk); brx_start <= 1'b0;
+	for (k = 0; k < 42; k++) begin
+		@(posedge clk); brx_valid <= 1'b1; brx_data <= (k < 6) ? 8'hFF : 8'h55;
+	end
+	@(posedge clk); brx_valid <= 1'b0;
+	repeat (6) @(posedge clk);
+	en_rd8(4'h2, b, err);
+	check(b == 8'h08, $sformatf("short 42B wire RX with !ENA_SHORT sets RX_SHORT_PKT (got %02x)", b));
+	en_wr8(4'h2, 8'hDF);
+
+	// Check 10: Late-ISR EN_RX chain promotion (SETSUPDATE|CLRCOMPLETE when COMPLETE && !ENABLE)
+	dma_wr32(17'h00150, 32'h0010_0000);          // RESET
+	dma_wr32(17'h04150, 32'h0400_0600);
+	dma_wr32(17'h04154, 32'h0400_0700);
+	dma_wr32(17'h00150, 32'h0001_0000);          // ENABLE=1, SUPDATE=0
+	// Deliver 1 valid 60B broadcast frame from wire so EN_RX completes -> COMPLETE=1, ENABLE=0
+	while (!brx_ready) @(posedge clk);
+	@(posedge clk); brx_start <= 1'b1; brx_len <= 11'd60;
+	@(posedge clk); brx_start <= 1'b0;
+	for (k = 0; k < 60; k++) begin
+		@(posedge clk); brx_valid <= 1'b1; brx_data <= (k < 6) ? 8'hFF : k[7:0];
+	end
+	@(posedge clk); brx_valid <= 1'b0;
+	k = 0;
+	while (!int_en_rx_dma && k < 500) begin @(posedge clk); k++; end
+	check(int_en_rx_dma && !er_enable, "EN_RX single buffer completed (COMPLETE=1, ENABLE=0)");
+	// Late ISR prepares Buffer 3 in Start/Stop and issues SETSUPDATE | CLRCOMPLETE (0x000A_0000)
+	dma_wr32(17'h04158, 32'h0400_0700);
+	dma_wr32(17'h0415C, 32'h0400_0800);
+	dma_wr32(17'h00150, 32'h000A_0000);
+	dma_rd32(17'h00150, sl);
+	check((sl == 32'h0900_0000) && er_enable, $sformatf("late ISR chain promoted Buffer 3 (CSR=%08x)", sl));
+
+	// Check 11: EN_RESET mid-TX aborts btx_req cleanly
+	en_wr8(4'h0, 8'hBE);
+	dma_wr32(17'h00110, 32'h0010_0000);
+	dma_wr32(17'h04110, 32'h0400_0100);
+	dma_wr32(17'h04114, 32'h8400_0110);
+	dma_wr32(17'h00110, 32'h0001_0000);
+	k = 0;
+	while (!btx_req && k < 200) begin @(posedge clk); k++; end
+	check(btx_req, "wire TX entered E_BTX");
+	en_wr8(4'h6, 8'h80);                         // EN_RESET = 1
+	@(posedge clk);
+	check(!btx_req, "EN_RESET aborted in-flight btx_req");
 
 	if (errors == 0) begin
 		$display("PASS: tb_tc_enet (%0d checks)", checks);
