@@ -2142,9 +2142,10 @@ always @(posedge clk) begin
 									if (r_unimp) begin
 										a_t <= T_NUM; a_e <= 17'd16257;
 										a_m <= unp_m;
-										r_stag <= 3'd5; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
+										r_stag <= 3'd0; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 									end
 									else begin
+										sh_src  <= {din[95], 15'h3F80, 16'd0, 1'b0, din[86:64], 40'd0};
 										sh_stag <= 3'd5;
 										cap_cmd <= {3'b010, r_fmt, r_dst, r_op};
 										cap_unimp <= 0; cap_t <= 0; cap_e1 <= 0; cap_pk <= 0;
@@ -2203,9 +2204,10 @@ always @(posedge clk) begin
 									if (r_unimp) begin
 										a_t <= T_NUM; a_e <= 17'd15361;
 										a_m <= unp_m;
-										r_stag <= 3'd5; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
+										r_stag <= 3'd0; begin fst <= F_NLZ; wb_r <= 1'b0; nz_ret <= F_NORM; acc_r <= 1'b0; end
 									end
 									else begin
+										sh_src  <= {din[95], 15'h3C00, 16'd0, 1'b0, din[83:32], 11'd0};
 										sh_stag <= 3'd5;
 										cap_cmd <= {3'b010, r_fmt, r_dst, r_op};
 										cap_unimp <= 0; cap_t <= 0; cap_e1 <= 0; cap_pk <= 0;

@@ -282,6 +282,17 @@ function automatic post_ok_fn(input [31:0] a, input [1:0] sz, input [3:0] r_en);
 	end
 endfunction
 
+function automatic cacheable_pa(input [31:0] a, input [3:0] r_en);
+	reg ok_rom, ok_ram, ok_vram;
+	begin
+		ok_rom  = (a[31:25] == 7'd0) && (a[23:17] == 7'd0) && (a[31:24] != NOCACHE_PAGE);
+		ok_ram  = (a[31:28] == 4'h0) && (a[27:25] >= 3'd2) && (a[27:25] <= 3'd5) &&
+		          r_en[a[26:25] - 2'd2];
+		ok_vram = (a[31:24] == 8'h0C);
+		cacheable_pa = ok_rom || ok_ram || ok_vram;
+	end
+endfunction
+
 wire        a_post  = post_ok_fn(a_o, siz, post_ram_en);
 wire        ts_post = (cst == C_IDLE) && !ts_n && !rw_n && (tt != 2'd3) && a_post;
 wire  [1:0] p_siz   = ts_post ? siz  : xsiz;
@@ -387,7 +398,7 @@ always @(posedge pclk) if (bclk_en) begin
 				end
 				else if (c_ack) begin
 					ta_n  <= 1'b0;
-					tci_n <= !(xrd && xa[31:24] == NOCACHE_PAGE);
+					tci_n <= !xrd || cacheable_pa(xa, post_ram_en);
 					d_i   <= rd_lanes;
 					beat  <= beat + 2'd1;
 					xlast <= !x_line || beat == 2'd3;

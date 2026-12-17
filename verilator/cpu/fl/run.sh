@@ -12,7 +12,7 @@ python3 "$HERE/mkprog.py" "$OUT/prog.hex" >/dev/null
 if [ ! -x "$OUT/tb_fl" ] || [ -n "$(find "$RTL" "$HERE" -newer "$OUT/tb_fl" -name '*.sv' | head -1)" ]; then
 	verilator --binary --timing -Wno-fatal -Wno-lint -Wno-style -Wno-TIMESCALEMOD -Wno-INITIALDLY \
 		-Wno-BLKLOOPINIT -Wno-MULTIDRIVEN -Wno-COMBDLY -Wno-BLKSEQ -Wno-UNOPTFLAT -Wno-LATCH \
-		-Wno-SIDEEFFECT -Wno-WIDTH -Wno-CASEINCOMPLETE --timescale-override 1ns/1ps \
+		-Wno-SIDEEFFECT -Wno-WIDTH -Wno-CASEINCOMPLETE -Wno-USEBEFOREDECL --timescale-override 1ns/1ps \
 		--x-assign fast --x-initial fast -O2 -j 0 --unroll-count 256 ${DEFS:-} \
 		+incdir+"$AP" +incdir+"$AP/fpu" +incdir+"$AP/gen" -I"$RTL" \
 		--top-module tb_fl -Mdir "$OUT" -o tb_fl "$HERE/tb_fl.sv" \
