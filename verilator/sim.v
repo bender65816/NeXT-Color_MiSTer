@@ -371,6 +371,7 @@ tc_memsys memsys
 	.rom_we(1'b0),
 	.rom_waddr(16'd0),
 	.rom_wdata(16'd0),
+	.rom_ioctl_wait(),
 
 	.hreg(hreg),
 	.vreg(vreg),
@@ -587,10 +588,14 @@ end
 
 // ---------------------------------------------------------------- ROM
 reg [8*256-1:0] romfile;
+reg [31:0]      rom_init [0:32767];
+integer         ri;
 initial begin
 	if (!$value$plusargs("rom=%s", romfile)) romfile = "rom.hex";
-	$readmemh(romfile, memsys.rom.mem);
-	$display("[SIM] ROM %0s loaded", romfile);
+	$readmemh(romfile, rom_init);
+	for (ri = 0; ri < 16384; ri = ri + 1)
+		ddr.rom_mem[ri] = {rom_init[2*ri + 1], rom_init[2*ri]};
+	$display("[SIM] ROM %0s loaded into DDR3 ($06040000)", romfile);
 end
 
 endmodule
