@@ -24,19 +24,23 @@
 module dsp56k_alu (
     input             clk,
     input             pre_en,      // first clock of the instruction
+    input       [1:0] mode,        // 0: parallel ALU op, 1: DIV, 2: NORM, 3: Tcc (valid when pre_en)
     input       [7:0] op,          // opcode bits 7:0 (valid when pre_en)
+    input             cc_ok,       // condition true on EL (for Tcc)
     input      [55:0] a,
     input      [55:0] b,
     input      [23:0] x0,
     input      [23:0] x1,
     input      [23:0] y0,
     input      [23:0] y1,
-    input      [15:0] sr,          // SR at the last clock (C, S1:S0 used)
+    input      [15:0] sr,          // SR (E1 for DIV/NORM pre-step; EL for flags/rounding)
     output reg        wr_d,        // write the destination accumulator
     output            dst_b,       // destination is B
     output reg [55:0] res,         // new destination accumulator value
     output reg [15:0] sr_out       // SR with the ALU flag updates applied
 );
+
+    localparam [1:0] M_DIV = 2'd1, M_NORM = 2'd2, M_TCC = 2'd3;
 
     // ------------------------------------------------------------------
     // helpers
@@ -111,7 +115,9 @@ module dsp56k_alu (
     // E1 pre-adder and EL logical/flag paths directly without registering
     // separate 56-bit d_q or 24-bit r24_q pipeline copies (-80 FFs).  Flags
     // E/U/Z/N are evaluated once via do_euzn at the end of the EL mux tree.
+    reg  [1:0]  mode_q;
     reg  [7:0]  op_q;
+    reg         dst_b_q;
     wire [7:0]  op_mux = pre_en ? op : op_q;
     wire [55:0] d_in = op_mux[3] ? b : a;
     wire [55:0] o_in = op[3] ? a : b;
@@ -149,20 +155,40 @@ module dsp56k_alu (
 
     reg  [55:0] dpre, spre;
     reg         c_pre, v_pre;
-    reg         sub_pre;
+    reg         sub_pre, dst_b_pre;
     always @* begin
         dpre = d_in;
         spre = 56'd0;
         c_pre = 1'b0;
         v_pre = 1'b0;
         sub_pre = 1'b0;
-        if (op[7]) begin
+        dst_b_pre = op[3];
+        if (mode == M_DIV) begin
+            dpre = {d_in[54:0], sr[0]};
+            spre = sext24(r24);
+            sub_pre = ~(d_in[55] ^ r24[23]);
+            v_pre = d_in[55] ^ d_in[54];
+        end else if (mode == M_NORM) begin
+            if (!sr[5] && sr[4] && !sr[2]) begin
+                dpre = {d_in[54:0], 1'b0};
+                c_pre = d_in[55];
+                v_pre = d_in[55] ^ d_in[54];
+            end else if (sr[5]) begin
+                dpre = {d_in[55], d_in[55:1]};
+                c_pre = d_in[0];
+            end
+        end else if (mode == M_TCC) begin
+            dpre = 56'd0;
+            spre = op[6] ? sext24(r24) : ((op[5:4] == 2'd0) ? o_in : 56'd0);
+            dst_b_pre = (op[6] || op[5:4] == 2'd0) ? op[3] : 1'b1;
+        end else if (op[7]) begin
             dpre = op[1] ? d_in : 56'd0;     // MAC adds to D, MPY starts at 0
             spre = prod;
             sub_pre = op[2];
         end else if (op[6]) begin
             spre = sext24(r24);
             case (op[2:0])
+                3'd1: dpre = 56'd0;                       // tfr: 0 + spre
                 3'd4, 3'd5: sub_pre = 1'b1;              // sub, cmp
                 3'd7: begin                               // cmpm
                     dpre = abs56(d_in);
@@ -179,6 +205,7 @@ module dsp56k_alu (
                 default: spre = y_full;
             endcase
             case ({op[5:4], op[2:0]})
+                5'b00_001: dpre = 56'd0;                  // tfr acc: 0 + o_in
                 5'b00_010: begin                          // addr
                     dpre = {d_in[55], d_in[55:1]}; c_pre = d_in[0];
                 end
@@ -222,7 +249,9 @@ module dsp56k_alu (
     reg         c_pre_q, v_pre_q, sub_q;
     always @(posedge clk) begin
         if (pre_en) begin
+            mode_q  <= mode;
             op_q    <= op;
+            dst_b_q <= dst_b_pre;
             dpre_q  <= dpre;
             spre_q  <= spre;
             c_pre_q <= c_pre;
@@ -231,7 +260,7 @@ module dsp56k_alu (
         end
     end
 
-    assign dst_b = op_q[3];
+    assign dst_b = dst_b_q;
 
     // ------------------------------------------------------------------
     // post-stage (last clock)
@@ -267,7 +296,23 @@ module dsp56k_alu (
         sr_out  = sr;
         l24     = d1;
         do_euzn = 1'b0;
-        if (op_q[7]) begin
+        if (mode_q == M_DIV) begin
+            wr_d = 1'b1;
+            res  = mr;
+            sr_out[0] = ~mr[55];
+            sr_out[1] = v_pre_q;
+            if (v_pre_q) sr_out[6] = 1'b1;
+        end else if (mode_q == M_NORM) begin
+            wr_d = 1'b1;
+            res  = mr;
+            do_euzn = 1'b1;
+            sr_out[0] = c_pre_q;
+            sr_out[1] = v_pre_q;
+            if (v_pre_q) sr_out[6] = 1'b1;
+        end else if (mode_q == M_TCC) begin
+            wr_d = cc_ok;
+            res  = mr;
+        end else if (op_q[7]) begin
             // mpy / mpyr / mac / macr
             wr_d = 1'b1;
             res  = op_q[0] ? rnd_r : mr;
@@ -285,7 +330,7 @@ module dsp56k_alu (
                     sr_out[0] = c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
                 end
                 3'd1: begin                               // tfr
-                    wr_d = 1'b1; res = spre_q;
+                    wr_d = 1'b1; res = mr;
                 end
                 3'd5, 3'd7: begin                         // cmp / cmpm
                     res = mr; do_euzn = 1'b1;
@@ -307,7 +352,7 @@ module dsp56k_alu (
         end else begin
             case ({op_q[5:4], op_q[2:0]})
                 5'b00_000: ;                              // move / undefined
-                5'b00_001: begin wr_d = 1'b1; res = spre_q; end   // tfr acc
+                5'b00_001: begin wr_d = 1'b1; res = mr; end       // tfr acc
                 5'b00_010, 5'b00_110: begin               // addr / subr
                     wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_pre_q | c_m; sr_out[1] = v_m; if (v_m) sr_out[6] = 1'b1;
@@ -370,11 +415,11 @@ module dsp56k_alu (
                     end
                 end
                 5'b10_010: begin                          // asr
-                    wr_d = 1'b1; res = dpre_q; do_euzn = 1'b1;
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_pre_q; sr_out[1] = 1'b0;
                 end
                 5'b11_010: begin                          // asl
-                    wr_d = 1'b1; res = dpre_q; do_euzn = 1'b1;
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[0] = c_pre_q; sr_out[1] = v_pre_q; if (v_pre_q) sr_out[6] = 1'b1;
                 end
                 5'b10_011: begin                          // lsr
@@ -398,7 +443,7 @@ module dsp56k_alu (
                     sr_out[0] = d1[23]; sr_out[3] = l24[23]; sr_out[2] = (l24 == 24'd0); sr_out[1] = 1'b0;
                 end
                 5'b10_110: begin                          // abs
-                    wr_d = 1'b1; res = dpre_q; do_euzn = 1'b1;
+                    wr_d = 1'b1; res = mr; do_euzn = 1'b1;
                     sr_out[1] = d_ovf; if (d_ovf) sr_out[6] = 1'b1;
                 end
                 5'b11_110: begin                          // neg
