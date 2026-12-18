@@ -73,6 +73,15 @@ wire        in_dl = (addr[28:11] == DLINK[28:11]);
 reg         rd_dl = 0;
 reg  [63:0] rxw, rxr;
 
+// The 128 KB boot ROM window (rtl/tc_rom.sv: ARM byte $30200000,
+// 16384 x 64-bit words = DDRAM_ADDR $06040000..$06043FFF).
+// No initial zero-loop so sim.v's initial $readmemh is never overwritten.
+localparam [28:0] ROM_WIN = 29'h0604_0000;
+reg  [63:0] rom_mem [0:16383];
+wire        in_rom = (addr[28:14] == ROM_WIN[28:14]);
+reg         rd_rom = 0;
+reg  [13:0] rd_raddr = 0;
+
 always @(posedge clk) begin
 	lfsr <= {lfsr[14:0], lfsr[15] ^ lfsr[13] ^ lfsr[12] ^ lfsr[10]};
 	dout_ready <= 0;
@@ -105,16 +114,22 @@ always @(posedge clk) begin
 			end
 		end
 		else if (we && in_dl) dl[ma] <= din;
+		else if (we && in_rom) begin
+			for (i = 0; i < 8; i = i + 1)
+				if (be[i]) rom_mem[addr[13:0]][8*i +: 8] <= din[8*i +: 8];
+		end
 		else if (we) begin
 			if (!in_win) $display("[DDR3] write outside the VRAM window: %07X", addr);
 			else for (i = 0; i < 8; i = i + 1)
 				if (be[i]) mem[a][8*i +: 8] <= din[8*i +: 8];
 		end
 		if (rd) begin
-			if (!in_win && !in_mb && !in_dl) $display("[DDR3] read outside the VRAM window: %07X", addr);
+			if (!in_win && !in_mb && !in_dl && !in_rom) $display("[DDR3] read outside the VRAM window: %07X", addr);
 			rd_mb    <= in_mb;
 			rd_dl    <= in_dl;
+			rd_rom   <= in_rom;
 			rd_maddr <= ma;
+			rd_raddr <= addr[13:0];
 			if (rd_pend) $display("[DDR3] second read issued while one is outstanding");
 			rd_pend <= 1;
 			rd_left <= burstcnt;
@@ -126,8 +141,9 @@ always @(posedge clk) begin
 	if (rd_pend) begin
 		if (rd_wait > 0) rd_wait <= rd_wait - 1;
 		else begin
-			dout       <= rd_mb ? mb[rd_maddr] : rd_dl ? dl[rd_maddr] : mem[rd_addr];
+			dout       <= rd_mb ? mb[rd_maddr] : rd_dl ? dl[rd_maddr] : rd_rom ? rom_mem[rd_raddr] : mem[rd_addr];
 			rd_maddr   <= rd_maddr + 1'b1;
+			rd_raddr   <= rd_raddr + 14'd1;
 			dout_ready <= 1;
 			rd_addr    <= rd_addr + 1'b1;
 			rd_left    <= rd_left - 8'd1;
