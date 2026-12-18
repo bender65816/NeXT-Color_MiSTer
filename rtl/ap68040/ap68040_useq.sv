@@ -52,6 +52,8 @@ logic  [9:0] upc;               // address of uw_q
 uword_t      uw_q;              // microcode word at upc (the ROM's output)
 logic        uw_v;              // uw_q is valid for the current instruction
 logic        exc_mode;          // running an exception routine
+(* preserve *) logic exc_mode_ea;
+(* preserve *) logic exc_mode_src;
 logic        first;
 logic        ind0, ind1;        // pointer of EA0 / EA1 already loaded
 logic        def_v;             // a deferred source update is pending
@@ -69,7 +71,11 @@ logic  [1:0] mv_fix;            // fix-up uops emitted after the last transfer
 // the instruction being sequenced: the D1 FIFO head, or nothing for an
 // exception routine
 dinst_t      src;
-always_comb src = exc_mode ? '0 : rq0;
+always_comb begin
+	src     = exc_mode_src ? '0 : rq0;
+	src.ea0 = exc_mode_ea  ? '0 : rq0.ea0;
+	src.ea1 = exc_mode_ea  ? '0 : rq0.ea1;
+end
 logic        src_first;
 assign src_first = first;
 
@@ -853,7 +859,7 @@ always_ff @(posedge clk) begin
 	if (!nreset) begin
 		upc      <= '0;
 		uw_v     <= 1'b0;
-		exc_mode <= 1'b0;
+		{exc_mode, exc_mode_ea, exc_mode_src} <= 3'b000;
 		first    <= 1'b1;
 		ind0     <= 1'b0;
 		ind1     <= 1'b0;
@@ -921,7 +927,7 @@ always_ff @(posedge clk) begin
 			mv_act <= 1'b0;
 			mv_t11 <= 1'b0;
 			mv_fix <= 2'd0;
-			if (exc_mode) exc_mode <= 1'b0;
+			if (exc_mode) {exc_mode, exc_mode_ea, exc_mode_src} <= 3'b000;
 		end
 
 		if (flush) begin
@@ -933,10 +939,10 @@ always_ff @(posedge clk) begin
 			mv_t11 <= 1'b0;
 			mv_fix <= 2'd0;
 			uq_n  <= 2'd0;
-			if (!exc_go) exc_mode <= 1'b0;
+			if (!exc_go) {exc_mode, exc_mode_ea, exc_mode_src} <= 3'b000;
 		end
 		if (exc_go) begin
-			exc_mode <= 1'b1;
+			{exc_mode, exc_mode_ea, exc_mode_src} <= 3'b111;
 			first    <= 1'b1;
 			ssp      <= exc_ssp;
 			uq_n     <= 2'd0;

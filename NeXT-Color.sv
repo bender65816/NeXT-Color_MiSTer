@@ -265,7 +265,7 @@ assign LED_DISK = {1'b0, sd_busy | sd_ack_v[4] | sd_ack_v[6]};
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
-localparam CLK_SYS_HZ = 28000000;   // rtl/pll/pll_0002.v outclk_0
+localparam CLK_SYS_HZ = 29000000;   // rtl/pll/pll_0002.v outclk_0 (29/87/58 MHz)
 
 wire clk_sys, clk_ram, clk_ram_ph, clk_cpu, pll_locked;
 pll pll

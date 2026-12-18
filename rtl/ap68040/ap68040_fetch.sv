@@ -166,7 +166,7 @@ logic [15:0]   qw [QN];
 (* ramstyle = "MLAB, no_rw_check" *) logic [$bits(pd_t)-1:0] qpr_e [8];
 (* ramstyle = "MLAB, no_rw_check" *) logic [$bits(pd_t)-1:0] qpr_o [8];
 logic  [3:0]   qh;             // the ring's head
-pd_t           qp0;
+(* altera_attribute = "-name MAX_FANOUT 16" *) pd_t qp0;
 // synthesis translate_off
 pd_t           qps [QN];       // (simulation: the shifting model, checked)
 // synthesis translate_on
