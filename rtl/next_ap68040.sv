@@ -69,8 +69,8 @@ module next_ap68040
 	parameter        FPU_PIPE     = 0,             // AP68040 area options
 	parameter        LOOP_PRED    = 0,
 	parameter        EARLY_RES    = 0,
-	parameter        DC1_ATC      = 0,             // AP68040 timing options (off at 52 MHz to save ALMs;
-	parameter        SKID         = 0,             //   turn on only if pushing clk_cpu >= 60 MHz)
+	parameter        DC1_ATC      = 0,             // AP68040 area/congestion options: keep LAB occupancy < 97%
+	parameter        SKID         = 0,             //   so Fitter routing stays uncongested at 58 MHz clk_cpu
 	parameter        SNOOP        = 2,             // 1: snoop DMA writes after the fact; 2: flush lines before DMA
 	parameter        CPU2X        = 1,             // the core on clk_cpu = 2 x clk, its bus on every other edge
 	parameter [7:0]  NOCACHE_PAGE = 8'h02,         // physical [31:24] read with TCI

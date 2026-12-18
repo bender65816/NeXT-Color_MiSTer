@@ -365,8 +365,7 @@ int main(int argc, char **argv) {
             uint32_t c_cyc = dsp_core.instr_cycle;
             if (per_touch) { ends_per++; stop_nocmp = true; break; }
             if (dsp_core.mode == 1 || (dsp_core.registers[DSP_REG_OMR] & 3) == 1) { ends_mode++; stop_nocmp = true; break; }
-            // Hatari's bit-reverse with a zero modifier sets bit 16 (see dsp56k_core.sv);
-            // Hatari ORI/RTI leaves unimplemented SR bits 14,12,7 unmasked.
+            // Mask R0-R7 to 16 bits and unimplemented SR bits 14,12,7 per DSP56001 manual.
             for (int i = 0; i < 8; i++) dsp_core.registers[DSP_REG_R0 + i] &= 0xffff;
             dsp_core.registers[DSP_REG_SR] &= 0xaf7f;
             if (c_cyc >= 100 && dsp_core.pc == pc_before) { ends_und++; stop_nocmp = true; break; }

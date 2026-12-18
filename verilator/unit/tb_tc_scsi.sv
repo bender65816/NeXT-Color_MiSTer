@@ -128,6 +128,7 @@ logic  [5:0] img_mounted = 0;
 logic [63:0] img_size = 0;
 wire   [2:0] sd_unit;
 wire  [31:0] sd_lba;
+wire   [5:0] sd_blk_cnt;
 wire         sd_rd, sd_wr;
 logic        sd_ack = 0;
 logic [13:0] sd_buff_addr = 0;
@@ -160,7 +161,7 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) scsi (
 	.ch_bufreset(ch_bufreset), .ch_bufofs(ch_bufofs),
 	.int_scsi(int_scsi),
 	.img_mounted(img_mounted), .img_readonly(1'b0), .img_size(img_size),
-	.sd_unit(sd_unit), .sd_lba(sd_lba), .sd_rd(sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
+	.sd_unit(sd_unit), .sd_lba(sd_lba), .sd_blk_cnt(sd_blk_cnt), .sd_rd(sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
 	.sd_buff_wr(sd_buff_wr), .sd_busy(sd_busy), .sd_hold(1'b0),
 	.cd_fwd_stb(cd_fwd_stb), .cd_stop_stb(cd_stop_stb),
@@ -292,7 +293,7 @@ logic  [7:0] disk [0:DISK_BLOCKS*512-1];
 logic [63:0] unit_size [0:3];           // next_mount_hook: bytes per unit
 logic  [7:0] win_buf [0:511];
 logic  [7:0] win_cmd_buf [0:511];
-int          sd_reads = 0, sd_writes = 0, win_reads = 0;
+int          sd_reads = 0, sd_bursts = 0, sd_writes = 0, win_reads = 0;
 int          pf_launches = 0, rd_cache_hits = 0;
 logic        pf_rd_q = 1'b0;
 always @(posedge clk) begin
@@ -429,6 +430,7 @@ hst_t        hst = H_IDLE;
 logic        hph = 0, hwin = 0;
 logic [31:0] hlba = 0;
 logic  [2:0] hunit = 0;
+logic [13:0] hlast_byte = 14'd511;
 
 always @(posedge clk) begin
 	sd_buff_wr <= 1'b0;
@@ -439,27 +441,35 @@ always @(posedge clk) begin
 			hunit <= sd_unit;
 			hwin  <= (sd_lba >= 32'h7C00_0000);
 			hph   <= 1'b0;
+			hlast_byte <= (({8'd0, sd_blk_cnt} + 14'd1) << 9) - 14'd1;
 			sd_ack <= 1'b1;
 			sd_buff_addr <= 14'd0;
 			if (sd_lba >= 32'h7C00_0000) begin
 				check(sd_unit == 3'd3, "a window request must use slot 3");
+				check(sd_blk_cnt == 6'd0, "a window request must be single-block");
 				if (sd_rd) begin host_fill(sd_lba); win_reads++; end
 			end
 			else begin
 				check(int'(sd_unit) == DISK_UNIT, $sformatf("sector access on unit %0d", sd_unit));
-				check(sd_lba < DISK_BLOCKS, "sector LBA beyond the image");
-				if (sd_rd) sd_reads++; else sd_writes++;
+				check(sd_wr ? (sd_blk_cnt == 6'd0) : (sd_blk_cnt <= 6'd7),
+				      $sformatf("burst sd_blk_cnt=%0d out of range", sd_blk_cnt));
+				check(({1'b0, sd_lba} + {27'd0, sd_blk_cnt} + 33'd1) <= DISK_BLOCKS,
+				      "sector LBA burst beyond the image");
+				if (sd_rd) begin sd_reads += int'(sd_blk_cnt) + 1; sd_bursts++; end
+				else sd_writes++;
 			end
 			hst <= sd_rd ? H_RD : H_WR;
 		end
 	end
 	H_RD: begin
-		if (!hph) begin
+		if (!hph) begin : h_rd_step
+			logic [31:0] cur_lba;
+			cur_lba = hlba + {27'd0, sd_buff_addr[13:9]};
 			sd_buff_dout <= hwin ? win_buf[sd_buff_addr[8:0]]
-			                     : disk[{hlba[11:0], sd_buff_addr[8:0]}];
+			                     : disk[{cur_lba[11:0], sd_buff_addr[8:0]}];
 			sd_buff_wr <= 1'b1;
 			hph <= 1'b1;
-			if (sd_buff_addr[8:0] == 9'd511) begin
+			if (sd_buff_addr == hlast_byte) begin
 				sd_ack <= 1'b0;
 				hst <= H_IDLE;
 			end
@@ -1444,19 +1454,35 @@ initial begin
 	check(sc_next_save == sc_scratch, $sformatf("WRITE: Next at stop %08x, want the scratch start", sc_next_save));
 	read_and_check(100, 2);
 
-	// Dual-bank ping-pong read-ahead & 2-way LRU sector cache verification:
+	// Dual-bank 2 x 4 KB (2 x 8-sector) multi-block sd_blk_cnt burst read-ahead
+	// & 2-way LRU track cache verification:
 	// (a) Prior multi-block reads (16 + 3 + 7 + 2 = 28 blocks, 4 commands -> 24
-	//     prefetched trailing blocks) must have launched background prefetches
-	//     and hit in X_RD_SECT without foreground HPS stalls.
-	// (b) Alternating single-block reads of LBA 500 and LBA 600 must both reside
+	//     trailing blocks) must have hit in X_RD_SECT (>=24 hits) using multi-block
+	//     bursts (16-block read = 1 fg 8B burst + 1 overlapped bg 8B burst).
+	// (b) A 32-block (16 KB) sequential read must execute in exactly 4 HPS bursts
+	//     (1 fg + 3 overlapped bg 8-sector bursts, 31 cache hits), and repeat
+	//     single-block reads anywhere in the trailing 16 blocks (816..831) must
+	//     hit with 0 HPS transactions.
+	// (c) Alternating single-block reads of LBA 500 and LBA 600 must both reside
 	//     in the 2-way LRU cache and serve repeat reads with 0 HPS sd_reads.
-	// (c) Writing LBA 500 must invalidate the cache so re-reading fetches fresh data.
+	// (d) Writing LBA 500 must invalidate the cache so re-reading fetches fresh data.
 	begin : cache_and_prefetch_chk
-		int r0, h0;
-		$display("ping-pong read-ahead & 2-way LRU sector cache");
-		check(pf_launches >= 24 && rd_cache_hits >= 24,
-		      $sformatf("multi-block read-ahead overlap: pf_launches=%0d hits=%0d (want >=24)",
-		                pf_launches, rd_cache_hits));
+		int r0, b0, p0, h0;
+		$display("multi-block 2x4KB burst read-ahead & 2-way LRU track cache");
+		check(pf_launches >= 1 && rd_cache_hits >= 24 && sd_bursts <= 8,
+		      $sformatf("multi-block burst read-ahead: pf=%0d hits=%0d bursts=%0d",
+		                pf_launches, rd_cache_hits, sd_bursts));
+		r0 = sd_reads; b0 = sd_bursts; p0 = pf_launches; h0 = rd_cache_hits;
+		read_and_check(800, 32);
+		check((sd_reads - r0) == 32 && (sd_bursts - b0) == 4 &&
+		      (pf_launches - p0) == 3 && (rd_cache_hits - h0) == 31,
+		      $sformatf("32-block (16KB) burst read: reads=%0d (32) bursts=%0d (4) pf=%0d (3) hits=%0d (31)",
+		                sd_reads - r0, sd_bursts - b0, pf_launches - p0, rd_cache_hits - h0));
+		r0 = sd_reads;
+		read_and_check(819, 1);
+		read_and_check(829, 1);
+		check(sd_reads == r0,
+		      $sformatf("16-sector track cache random hit: delta sd_reads=%0d (want 0)", sd_reads - r0));
 		read_and_check(500, 1);
 		read_and_check(600, 1);
 		r0 = sd_reads;

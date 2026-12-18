@@ -719,12 +719,19 @@ always_comb begin
 		// a first part -- checked below; the go was the long path into
 		// the target)
 		else if ((a0.rt == UA_JSR || a0.rt == UA_JMP) &&
-		         (nrec.ea0.m == EM_ABSW || nrec.ea0.m == EM_ABSL || nrec.ea0.m == EM_PC16)) begin
-			ntarget = nrec.ea0.bd;
-			teq     = (nrec.ea0.m == EM_ABSL) ? ({win[1], win[2]} == bt_tgt) :
-			          (nrec.ea0.m == EM_ABSW) ? (sx16(win[1]) == bt_tgt) :
-			                                    (sx16(win[1]) == bt_d2);
-			nredir  = 1'b1;
+		         (opw[5:3] == 3'b111 && opw[2:0] <= 3'd2)) begin
+			if (opw[1]) begin
+				disp   = sx16(win[1]);
+				pcrel  = 1'b1;
+				teq    = (sx16(win[1]) == bt_d2);
+			end else if (opw[0]) begin
+				ntarget = {win[1], win[2]};
+				teq     = ({win[1], win[2]} == bt_tgt);
+			end else begin
+				ntarget = sx16(win[1]);
+				teq     = (sx16(win[1]) == bt_tgt);
+			end
+			nredir = 1'b1;
 			// the target is known: JSR is a single push (as BSR); the
 			// routine is changed as the record enters the FIFO, so the
 			// return stack logic sees UA_JSR

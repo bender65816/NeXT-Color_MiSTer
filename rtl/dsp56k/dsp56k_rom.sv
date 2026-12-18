@@ -52,9 +52,15 @@ module dsp56k_rom (
         endcase
     endfunction
 
+    (* ramstyle = "M10K", romstyle = "M10K" *) reg [23:0] p_rom [0:31];
+    integer pk;
+    initial begin
+        for (pk = 0; pk < 32; pk = pk + 1) p_rom[pk] = p_rom_word(pk[4:0]);
+    end
+
     always @(posedge clk) begin
-        p_q_a <= p_rom_word(p_addr_a);
-        p_q_b <= p_rom_word(p_addr_b);
+        p_q_a <= p_rom[p_addr_a];
+        p_q_b <= p_rom[p_addr_b];
     end
     always @(posedge clk) if (x_en) begin
         case (x_addr)

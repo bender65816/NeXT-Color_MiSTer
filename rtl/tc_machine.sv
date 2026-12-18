@@ -682,13 +682,13 @@ tc_tdma dma (
 wire  [2:0] scsi_sd_unit;
 wire [31:0] scsi_sd_lba, ca_lba;
 wire        scsi_sd_rd, scsi_sd_busy, ca_req, ca_act, ca_rd, cd_fwd_stb, cd_stop_stb;
-wire  [5:0] ca_blk_cnt;
+wire  [5:0] scsi_sd_blk_cnt, ca_blk_cnt;
 reg         cd_mounted = 1'b0;
 always @(posedge clk) if (img_mounted[3]) cd_mounted <= (img_size != 64'd0);
 
 assign sd_unit    = ca_act ? 3'd3 : scsi_sd_unit;
 assign sd_lba     = ca_act ? ca_lba : scsi_sd_lba;
-assign sd_blk_cnt = ca_act ? ca_blk_cnt : 6'd0;
+assign sd_blk_cnt = ca_act ? ca_blk_cnt : scsi_sd_blk_cnt;
 assign sd_rd      = scsi_sd_rd | ca_rd;
 assign sd_busy    = scsi_sd_busy | ca_act;
 
@@ -703,7 +703,7 @@ tc_scsi #(.CLK_HZ(CLK_HZ)) esp (
 	.ch_bufreset(ch_bufreset), .ch_bufofs(ch_bufofs),
 	.int_scsi(int_scsi),
 	.img_mounted(img_mounted), .img_readonly(img_readonly), .img_size(img_size),
-	.sd_unit(scsi_sd_unit), .sd_lba(scsi_sd_lba), .sd_rd(scsi_sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
+	.sd_unit(scsi_sd_unit), .sd_lba(scsi_sd_lba), .sd_blk_cnt(scsi_sd_blk_cnt), .sd_rd(scsi_sd_rd), .sd_wr(sd_wr), .sd_ack_in(sd_ack),
 	.sd_buff_addr(sd_buff_addr), .sd_buff_dout(sd_buff_dout), .sd_buff_din(sd_buff_din),
 	.sd_buff_wr(sd_buff_wr), .sd_busy(scsi_sd_busy), .sd_hold(ca_req | ca_act),
 	.cd_fwd_stb(cd_fwd_stb), .cd_stop_stb(cd_stop_stb),

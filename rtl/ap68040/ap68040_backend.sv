@@ -661,7 +661,8 @@ ap68040_fpif #(.FPU_REVISION(FPU_REVISION), .FPU_PIPE(FPU_PIPE)) fpif (
 	.fuse(ex_u.sz == SZ_W), .eal(ex_u.sz == SZ_B),
 	.imm(ex_u.imm[7:0]), .immb(ex_u.imm_b[7:0]),
 	.av(ex_av), .bv(ex_bv), .aw(ex_a[15:0]), .bw(ex_b[15:0]),
-	.dw_a(dc2_a[15:0]), .dw_b(dc2_b[15:0]), .dw_ld(!stall_ex), .latch(ex_latch), .ea(ex_ea), .pc(ex_u.pc),
+	.dw_a(dc2_a[15:0]), .dw_b(dc2_b[15:0]), .dw_sub(dc2_u.cond), .dw_fuse(dc2_u.sz == SZ_W),
+	.dw_ld(!stall_ex), .latch(ex_latch), .ea(ex_ea), .pc(ex_u.pc),
 	.safe(!wb_v || wb_fpchk), .adv(adv_ex), .kill(kill_now),
 	.hold(fp_hold), .res(fp_res), .dkill(fp_dkill), .taken(fp_taken),
 	.xvec(fp_xvec), .xfmt(fp_xfmt), .xnext(fp_xnext), .xaddr(fp_xaddr),
@@ -1347,7 +1348,7 @@ wire        ex_mispred = ex_br && ((ex_taken != ex_u.pred) ||
 // still go at WB (the front end is not flushed again), and AG takes
 // nothing in between
 logic       eredir_pend, wb_eredir;
-wire        ex_early = ex_mispred && !ex_u.ser && !ex_sr_we &&
+wire        ex_early = ex_mispred && !ex_amem && !ex_bmem && !ex_is_fp && !ex_u.ser && !ex_sr_we &&
                        !(ex_u.last && (smc_pend || ex_smc)) && ex_exc0 &&
                        !ex_fault && (ex_xvec == 8'd0) && !ex_odd && !kill_now && !flush;
 
@@ -1567,8 +1568,8 @@ end
 
 
 // WB holds: store not accepted yet; RESET until RSTO is done
-wire wb_reset    = (wb_u.op == OP_MISC) && (wb_u.cond == 4'd1);
-wire wb_mt       = (wb_u.op == OP_MISC) && (wb_u.cond >= 4'd3) && (wb_u.cond <= 4'd5);
+// Registered with wb_u on adv_ex (like wb_st/wb_stv) so wb_u.op/cond stay off wb_hold.
+logic wb_reset, wb_mt;
 logic mt_seen;                // the DMU finished this WB uop's maintenance
 assign wb_hold = wb_v && (halted || (!wb_is_exc &&
                  ((wb_st && !dm_st_rdy) || (wb_st && dm_st_fault) ||
@@ -1824,14 +1825,14 @@ always_ff @(posedge clk) begin
 			dc1_upd2 <= ag_u2v;
 		end
 		if (!stall_dc1) dc1_v <= adv_ag;
-		else begin
-			if (exw_fw && dc1_u.a_src == OS_REG && dc1_u.a_reg == exw_reg) dc1_a <= exw_val;
-			if (exw_fw && dc1_u.b_src == OS_REG && dc1_u.b_reg == exw_reg) dc1_b <= exw_val;
+		else if (!stall_ex) begin
+			if (exw_cap && dc1_u.a_src == OS_REG && dc1_u.a_reg == exw_reg) dc1_a <= exw_val;
+			if (exw_cap && dc1_u.b_src == OS_REG && dc1_u.b_reg == exw_reg) dc1_b <= exw_val;
 		end
 		// snoop into the uop entering DC1
-		if (adv_ag && exw_fw) begin
-			if (ag_u.a_src == OS_REG && ag_u.a_reg == exw_reg) dc1_a <= exw_val;
-			if (ag_u.b_src == OS_REG && ag_u.b_reg == exw_reg) dc1_b <= exw_val;
+		if (adv_ag && !stall_ex) begin
+			if (exw_cap && ag_u.a_src == OS_REG && ag_u.a_reg == exw_reg) dc1_a <= exw_val;
+			if (exw_cap && ag_u.b_src == OS_REG && ag_u.b_reg == exw_reg) dc1_b <= exw_val;
 		end
 
 		//------------------------------------------------------------------
@@ -1841,15 +1842,15 @@ always_ff @(posedge clk) begin
 			dc2_u    <= dc1_u;
 			dc2_ee   <= dc1_ee;
 			dc2_er   <= dc1_er;
-			dc2_a    <= (exw_fw && dc1_u.a_src == OS_REG && dc1_u.a_reg == exw_reg) ? exw_val : dc1_a;
-			dc2_b    <= (exw_fw && dc1_u.b_src == OS_REG && dc1_u.b_reg == exw_reg) ? exw_val : dc1_b;
+			dc2_a    <= (!stall_ex && exw_cap && dc1_u.a_src == OS_REG && dc1_u.a_reg == exw_reg) ? exw_val : dc1_a;
+			dc2_b    <= (!stall_ex && exw_cap && dc1_u.b_src == OS_REG && dc1_u.b_reg == exw_reg) ? exw_val : dc1_b;
 			dc2_ea   <= dc1_ea;
 			dc2_upd  <= dc1_upd;
 			dc2_upd2 <= dc1_upd2;
 		end
-		else if (dc2_v && exw_fw) begin
-			if (dc2_u.a_src == OS_REG && dc2_u.a_reg == exw_reg) dc2_a <= exw_val;
-			if (dc2_u.b_src == OS_REG && dc2_u.b_reg == exw_reg) dc2_b <= exw_val;
+		else if (dc2_v && !stall_ex) begin
+			if (exw_cap && dc2_u.a_src == OS_REG && dc2_u.a_reg == exw_reg) dc2_a <= exw_val;
+			if (exw_cap && dc2_u.b_src == OS_REG && dc2_u.b_reg == exw_reg) dc2_b <= exw_val;
 		end
 		if (!stall_dc2) dc2_v <= adv_dc1;
 
@@ -1921,6 +1922,8 @@ always_ff @(posedge clk) begin
 			// flip-flop -- wb_exc's compare sat on the stall chain)
 			wb_stv      <= (ex_u.mem == M_ST || ex_u.mem == M_RMW) && !ex_stkill &&
 			               ex_exc0 && !ex_fault && ex_xvec == 8'd0 && !ex_odd;
+			wb_reset    <= (ex_u.op == OP_MISC) && (ex_u.cond == 4'd1);
+			wb_mt       <= (ex_u.op == OP_MISC) && (ex_u.cond >= 4'd3) && (ex_u.cond <= 4'd5);
 			wb_ok       <= ex_exc0 && !ex_fault && ex_xvec == 8'd0 && !ex_odd;
 			wb_st_data  <= ex_st;
 			// a store into the instruction stream just ahead (the fetch

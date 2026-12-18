@@ -2,16 +2,16 @@
 
 ## General description
 
-A NeXTstation Turbo Color core for MiSTer: a 56 MHz 68040, the Turbo chipset,
+A NeXTstation Turbo Color core for MiSTer: a 58 MHz 68040, the Turbo chipset,
 12-bit colour at 1120x832, NeXT ROM Rev 3.3 v74. It boots NeXTSTEP 3.3 to the
 colour desktop. Work in progress.
 
 Changes since 20261010:
-* the CPU at 56 MHz (the pipelined AP68040 on a 28 MHz machine bus with 84 MHz
-  +90-degree phase-shifted SDRAM) with instruction and copyback data caches,
+* the CPU at 58 MHz (the pipelined AP68040 on a 29 MHz machine bus with 87 MHz
+  +144-degree phase-shifted SDRAM) with instruction and copyback data caches,
   plus 68040 `RESET` instruction peripheral warm-reset, live Hardclock readback,
   and sub-longword device bus-error accuracy;
-* the DSP56001 in the FPGA (the Falcon_MiSTer DSP core, 14 MIPS at 28 MHz), for
+* the DSP56001 in the FPGA (the Falcon_MiSTer DSP core, 14.5 MIPS at 29 MHz), for
   Sound Kit and Music Kit, with switchable 24 KB (8K words) or 96 KB (32K words)
   external SRAM and full 44.1 kHz SSI serial digital audio (`X:$FFEC..$FFEF`,
   8/12/16/24-bit word lengths, `P:$000C..$0012` normal and `ROE`/`TUE` exception
@@ -49,10 +49,11 @@ Changes since 20261010:
   larger than the SDRAM module.
 
 The current stock-`sys/` build meets timing across all four temperature/voltage
-corners on every clock, including HDMI (56 MHz CPU / 28 MHz System / 84 MHz
-+144-deg SDRAM, +0.142 ns Slow 100C / +0.077 ns Slow -40C HDMI setup, +0.024 ns
-Slow 100C / +0.578 ns Slow -40C `clk_cpu` setup, +0.064 ns worst hold, 0.000 TNS;
-41,204 of 41,910 ALMs, 98.3%, 484 of 553 M10Ks; Quartus 17.0.2, SEED 3). On
+corners on every clock, including HDMI (58 MHz CPU / 29 MHz System / 87 MHz
++144-deg SDRAM, +0.322 ns Slow 100C / +0.055 ns Slow -40C HDMI setup, +0.240 ns
+Slow 100C / +0.274 ns Slow -40C `clk_cpu` setup, +0.367 ns `clk_ram`, +0.629 ns
+`clk_sys`, +1.525 ns `clk_vid`, +0.092 ns worst hold, 0.000 TNS; 40,978 of
+41,910 ALMs, 97.8%, 371 of 553 M10Ks, 67%; Quartus 17.0.2, SEED 4). On
 hardware it installs and boots
 NeXTSTEP 3.3, prints Display PostScript jobs through `np0`, streams 44.1 kHz
 DSP56001 SSI audio, boots both NS 3.3 DSP monitors, plays Music Kit scores live
@@ -61,16 +62,16 @@ configurations.
 
 | Part | State |
 |---|---|
-| CPU | 68040 at 56 MHz on a 28 MHz machine bus (the pipelined AP68040), FPU, MMU, hardware `RESET` output |
-| Memory | 16, 32 (default), 64 or 128 MB in 84 MHz +144-deg (+4.76 ns) phase-shifted SDRAM, no more than the SDRAM module |
+| CPU | 68040 at 58 MHz on a 29 MHz machine bus (the pipelined AP68040), FPU, MMU, hardware `RESET` output |
+| Memory | 16, 32 (default), 64 or 128 MB in 87 MHz +144-deg (+4.60 ns) phase-shifted SDRAM (no more than the SDRAM module); 128 KB Boot ROM backed in HPS DDR3 (`$3020_0000`) with a 4 KB M10K line cache |
 | Video | 1120x832 at 68.4 Hz, full Bt463 RAMDAC scan-out pipeline (dual-clock 528x24 palette, 16x24 Window Type Table, read/blink masks, overlays, cursor, 64-bit QWORD VRAM write coalescing, TMC timing) |
 | Keyboard and mouse | PS/2 keyboard and mouse via unified 16-entry M10K KMS event FIFO + M10K keymap |
-| SCSI | Three hard disks (`FORMAT UNIT` / `MODE SELECT` / `READ(12)` / `WRITE(12)`, `.vhd` support, dual-bank SDP M10K ping-pong read-ahead & 2-way LRU sector cache on IDs 0, 1, 2) and a CD-ROM drive (ID 3) with 44.1 kHz Redbook CDDA streaming |
+| SCSI | Three hard disks (`FORMAT UNIT` / `MODE SELECT` / `READ(12)` / `WRITE(12)`, `.vhd` support, 2x4 KB / 16-sector multi-block `sd_blk_cnt` SDP M10K track cache & read-ahead on IDs 0, 1, 2) and a CD-ROM drive (ID 3) with 44.1 kHz Redbook CDDA streaming |
 | Floppy | 2.88 MB 82077AA drive (720K, 1.44M and 2.88M images; `MT=1` multi-track, `bfd` boot & runtime `fdform` formatting) |
 | Ethernet | AT&T 7213 on the MiSTer's LAN (`!EN_EOP` scatter-gather TX, IEEE 802.3 FCS CRC-32, unicast, broadcast, multicast, RX backpressure deferral) |
 | Sound out | 16-bit stereo, 44.1 and 22.05 kHz + `$C7` `ASNDOUT`, 3-way saturating mix (KMS + Redbook CDDA + DSP56001 SSI) with 44.1 -> 48 kHz linear interpolation |
 | Sound in | 8,012 Hz mono G.711 mu-law CODEC + 44.1 kHz wideband DSP SSI tap via DE10-Nano LTC2308 ADC (OSD 0/+6/+12/-6 dB gain), TDMA channel 2, and KMS `$C7` digital loopback |
-| DSP56001 | In the FPGA, 14 MIPS, switchable 24 KB (8K words) or 96 KB (32K words) external SRAM, full 44.1 kHz SSI serial audio (`X:$FFEC..$FFEF`, `P:$000C..$0012`); Sound Kit and Music Kit work |
+| DSP56001 | In the FPGA, 14.5 MIPS, switchable 24 KB (8K words) or 96 KB (32K words) external SRAM, full 44.1 kHz SSI serial audio (`X:$FFEC..$FFEF`, `P:$000C..$0012`); Sound Kit and Music Kit work |
 | Laser printer | Online virtual NeXT 400/300 DPI Laser Printer (`$0200F000` + `C_PRINTER` TDMA, OSD `Letter` / `A4` / `Off`; NeXTSTEP `np0` / `lpr` Display PostScript printing) |
 | Serial ports | Z8530 SCC, ports A and B (64-byte M10K RX FIFOs, `WR3[5]` Auto-Enables `/RTS`/`/CTS` flow control, 3.6864 / 10 / 4 / 2 MHz clock mux, framing error, BRG zero-count, `UART_RTS/CTS/DTR/DSR`): 9600-115200 baud console on MiSTer UART, MIDI to an MT32-pi |
 | NVRAM / RTC | Motorola MCCS1850 with persistent 64-byte NVRAM on SD slot 6 (ROM-MAC default, auto-init save on blank `.nvr`, 1 s debounced auto-save) |
@@ -365,7 +366,7 @@ be lost.
   SSI synchronous serial audio port (`X:$FFEC..$FFEF`, 8/12/16/24-bit word
   lengths, internal and external 44.1 kHz stereo framing, and normal +
   `ROE`/`TUE` exception vectors `P:$000C..$0012`). It runs at the machine
-  clock, one instruction cycle per two clocks: 14 MIPS at 28 MHz. External RAM
+  clock, one instruction cycle per two clocks: 14.5 MIPS at 29 MHz. External RAM
   is selectable in **Advanced > DSP memory** between the standard 8K words
   (24 KB, default) and the 32K-word (96 KB) expansion. On hardware NeXTSTEP
   boots it, sndplay plays mu-law and ATC-compressed sounds through it, SSI
@@ -420,8 +421,8 @@ and 31250 for MIDI).
 * No attached ADB peripherals (the TMC ADB controller registers are modelled;
   input uses the native NeXT KMS keyboard and mouse), no SCC DMA, no second
   display.
-* The FPGA uses 98.6% of its logic (41,343 of 41,910 ALMs and 473 of 553 M10Ks
-  in the 56 / 28 / 84 MHz stock-`sys/` build), so fitter results can vary between
+* The FPGA uses 97.8% of its logic (40,978 of 41,910 ALMs and 371 of 553 M10Ks
+  in the 58 / 29 / 87 MHz stock-`sys/` build), so fitter results can vary between
   seeds: a build is released only when it meets timing across all four corners
   on every clock domain.
 

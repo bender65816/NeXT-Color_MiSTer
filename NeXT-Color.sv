@@ -215,7 +215,7 @@ wire        sd_ack      = (sd_unit < 3'd4) ? sd_ack_v[sd_unit[1:0]] : 1'b0;
 wire [31:0] fsd_lba;
 wire        fsd_rd, fsd_wr;
 wire  [7:0] fsd_buff_din;
-// persistent NVRAM on slot 6 (tc_mccs1850)
+wire        rom_ioctl_wait;
 reg         nv_sd_rd = 0, nv_sd_wr = 0;
 wire  [7:0] nv_rdata;
 wire  [7:0] nv_sd_din = (sd_buff_addr[13:6] == 8'd0) ? nv_rdata : 8'h00;
@@ -243,7 +243,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(7)) hps_io
 	.ioctl_wr(ioctl_wr),
 	.ioctl_addr(ioctl_addr),
 	.ioctl_dout(ioctl_dout),
-	.ioctl_wait(1'b0),
+	.ioctl_wait(rom_ioctl_wait),
 
 	.img_mounted(img_mounted_v),
 	.img_readonly(img_readonly),
@@ -254,7 +254,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(7)) hps_io
 	.sd_rd({nv_sd_rd, 1'b0, fsd_rd, {4{sd_rd}} & scsi_onehot}),
 	.sd_wr({nv_sd_wr, 1'b0, fsd_wr, {4{sd_wr}} & scsi_onehot}),
 	.sd_ack(sd_ack_v),
-	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, sd_blk_cnt, 6'd0, 6'd0, 6'd0}),
+	.sd_blk_cnt('{sd_blk_cnt, sd_blk_cnt, sd_blk_cnt, sd_blk_cnt, 6'd0, 6'd0, 6'd0}),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
 	.sd_buff_din('{sd_buff_din, sd_buff_din, sd_buff_din, sd_buff_din, fsd_buff_din, 8'd0, nv_sd_din}),
@@ -265,7 +265,7 @@ assign LED_DISK = {1'b0, sd_busy | sd_ack_v[4] | sd_ack_v[6]};
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 
-localparam CLK_SYS_HZ = 28000000;   // rtl/pll/pll_0002.v outclk_0
+localparam CLK_SYS_HZ = 29000000;   // rtl/pll/pll_0002.v outclk_0 (29/87/58 MHz)
 
 wire clk_sys, clk_ram, clk_ram_ph, clk_cpu, pll_locked;
 pll pll
@@ -771,6 +771,7 @@ tc_memsys #(.RAM_HZ(3 * CLK_SYS_HZ)) memsys
 	.rom_we(ioctl_download && rom_index && ioctl_wr && ioctl_addr[0] && ioctl_addr[26:17] == 0),
 	.rom_waddr(ioctl_addr[16:1]),
 	.rom_wdata({rom_even, ioctl_dout}),
+	.rom_ioctl_wait(rom_ioctl_wait),
 
 	.hreg(tmc_hreg),
 	.vreg(tmc_vreg),

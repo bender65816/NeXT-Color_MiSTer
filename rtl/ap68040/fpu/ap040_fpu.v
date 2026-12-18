@@ -316,7 +316,7 @@ localparam F_NLZ   = 5'd22;  // the normalizer's count registered, before its sh
 localparam F_PCAP  = 5'd23;  // deferred arithmetic exception frame captured into M10K
 localparam F_REST_LD = 5'd24; // BUSY CU_SAVEPC=$fe operand load from M10K frame_ram
 
-reg  [4:0] fst;
+(* altera_attribute = "-name MAX_FANOUT 32" *) reg  [4:0] fst;
 // unimp/unsupp decisions are made in the dispatch cycle (register
 // sources, still F_IDLE), during source conversion (F_SRC), and by the
 // destination-operand checks in F_EXEC and F_BIN.  Only the arithmetic
@@ -351,10 +351,13 @@ function acc_of;
 	end
 endfunction
 assign accepted = acc_r;
+reg  pcap_r;
+reg  packs_r;
+reg  [1:0] shk_mode;
 // synthesis translate_off
 always @(posedge clk)
-	if (nreset && acc_r !== acc_dec) begin
-		$display("FAIL: FPU accepted register %b, the state's %b (fst %0d)", acc_r, acc_dec, fst);
+	if (nreset && (acc_r !== acc_dec || pcap_r !== (fst == F_PCAP) || packs_r !== (fst == F_PACKS))) begin
+		$display("FAIL: FPU reg flags acc=%b/%b pcap=%b packs=%b (fst %0d)", acc_r, acc_dec, pcap_r, packs_r, fst);
 		$finish;
 	end
 // synthesis translate_on
@@ -364,7 +367,7 @@ reg        r_ae7;           // accrued-IOP before this instruction (fault backou
 reg        r_unimp;         // memory-source software op using normal converter
 reg        r_resume;        // normalized BUSY operands bypass datatype retraps
 reg  [2:0] r_stag;          // source tag retained while that conversion runs
-reg  [6:0] r_op;
+(* altera_attribute = "-name MAX_FANOUT 24" *) reg  [6:0] r_op;
 // the memory operand's significand in the working format, by r_fmt: one
 // bus (and one negator, of the integer left-aligned: the same bits as a
 // byte or word negated in place) for every unpack of din into a_m.  fpif
@@ -409,7 +412,7 @@ reg  [65:0] srad;             // sqrt radicand feed (its nonzero top: the
 reg   [6:0] loop_n;
 reg [127:60] mul_pd;          // registered 64x64 DSP product bits [127:60] (mantissa + G/R)
 reg          mul_pd_sticky;   // registered OR-reduction of product bits [59:0] (sticky S)
-reg   [3:0] op_kind;          // 0 none, 1 add, 2 mul, 3 div, 4 sqrt
+(* altera_attribute = "-name MAX_FANOUT 24" *) reg   [3:0] op_kind;          // 0 none, 1 add, 2 mul, 3 div, 4 sqrt
 reg   [4:0] sh_ret;           // staged shifter return state
 reg   [1:0] r_pr;             // rounding precision latched for F_UNFL
 reg         mv_st;            // a move's F_ROUND starts: record its exception shadow
@@ -424,7 +427,7 @@ reg         cap_unimp, cap_t, cap_e1, cap_pk;
 // (nlz_q), the state it returns to (nz_ret: F_NORM, F_NORM2, F_RESTORE_N)
 // shifts by it -- the count and the shift in one cycle, with the select
 // before and the result multiplexer after, did not close at 60 MHz
-reg   [6:0] nlz_q;
+(* altera_attribute = "-name MAX_FANOUT 16" *) reg   [6:0] nlz_q;
 reg   [4:0] nz_ret;
 reg signed [17:0] e_w;        // working exponent (wrap safe)
 // F_BIN's operand compares, registered from the operand registers every
@@ -446,7 +449,7 @@ reg        bq_fsub, bq_chop;  // r_op: FSUB family, FSGLMUL
 // The select is registered with the state (nsel[0]: F_RESTORE_N, nsel[1]:
 // F_NORM2, each entered from one place), so the encoder and shifter start
 // from flip-flops rather than from a decode of fst.
-reg  [1:0] nsel;
+(* altera_attribute = "-name MAX_FANOUT 16" *) reg  [1:0] nsel;
 
 // v >> n with every bit shifted out ORed into bit 0 (n >= 67: all out):
 // seven stages, each ORing what it shifts out into the sticky bit
@@ -703,9 +706,17 @@ wire [66:0] shr_out = shr_sticky(shr_fsm ? sh_v : {p2_sm, 3'd0}, shr_fsm ? sh_cn
 // along: the increment carries into the kept bits as it would from the
 // masked value, so a caller masks them off the sum.)
 wire [64:0] shk    = {1'b0, sh_v[66:3]};
-wire [64:0] shk_i  = shk + ((fst == F_PACKS) ? ((r_fmt == 3'd1) ? 65'h100_0000_0000 : 65'h800) :
-                            (fst == F_UNFL)  ? ((r_pr == 2'd1) ? 65'h100_0000_0000 :
-                                                (r_pr == 2'd2) ? 65'h800 : 65'd1) : 65'd1);
+wire [64:0] shk_i  = shk + (shk_mode[1] ? 65'h100_0000_0000 : shk_mode[0] ? 65'h800 : 65'd1);
+// synthesis translate_off
+wire [64:0] shk_i_ref = shk + ((fst == F_PACKS) ? ((r_fmt == 3'd1) ? 65'h100_0000_0000 : 65'h800) :
+                               (fst == F_UNFL)  ? ((r_pr == 2'd1) ? 65'h100_0000_0000 :
+                                                   (r_pr == 2'd2) ? 65'h800 : 65'd1) : 65'd1);
+always @(posedge clk)
+	if (nreset && (fst == F_PACKS || fst == F_UNFL || fst == F_PACKI) && shk_i !== shk_i_ref) begin
+		$display("FAIL: FPU shk_i %h != shk_i_ref %h (fst %0d shk_mode %0d)", shk_i, shk_i_ref, fst, shk_mode);
+		$finish;
+	end
+// synthesis translate_on
 
 // one 64x64 multiplier for both: the state machine multiplies only in
 // F_MULT, which it reaches with the pipeline empty
@@ -768,7 +779,7 @@ always @* begin
 	// F_PACKS: the denormal's rounding at the format's last bit
 	sd_pr  = sd_isS ? round_up(sh_v[43], sh_v[42], sh_v[41:0] != 0, a_s) :
 	                  round_up(sh_v[14], sh_v[13], sh_v[12:0] != 0, a_s);
-	if (fst == F_PACKS) begin
+	if (packs_r) begin
 		sd_E = {10'd0, sd_pr ? shk_i[63] : shk[63]};
 		sd_F = sd_pr ? shk_i[62:11] : shk[62:11];
 	end
@@ -837,7 +848,7 @@ always @* begin : dsq
 	ds_rem = ds_q2 ? d2[68:0] : r2b;
 end
 
-assign pbusy = p1_v || p2_v || p3_v || p4_v || p5_v || p6_v || (fst == F_PCAP);
+assign pbusy = p1_v || p2_v || p3_v || p4_v || p5_v || p6_v || pcap_r;
 assign pdone = pipe_issue;
 
 // the youngest writer in flight of register r: 0 none, 1 P1-P4 (wait),
@@ -1656,7 +1667,7 @@ ap040_frame_ram frame_ram (
 
 always @(posedge clk) begin
 	if (!nreset) begin
-		begin fst <= F_IDLE; wb_r <= (F_IDLE == F_WB); acc_r <= 1'b0; end
+		begin fst <= F_IDLE; wb_r <= (F_IDLE == F_WB); acc_r <= 1'b0; pcap_r <= 1'b0; packs_r <= 1'b0; shk_mode <= 2'd0; end
 		done <= 0; unimp <= 0; unsupp <= 0; exc_req <= 0; exc_vec <= 0;
 		fpcr <= 0; fpsr <= 0; fpiar <= 0;
 		fpu_used <= 0;
@@ -1700,6 +1711,8 @@ always @(posedge clk) begin
 		end
 		// (cleared outside F_BIN, so an abort cannot leave it set)
 		if (fst != F_BIN) bin_h <= 1'b0;
+		packs_r  <= 1'b0;
+		shk_mode <= 2'd0;
 		bq_ah   <= (a_m[63:40] == 24'h80_0000);
 		bq_bh   <= (b_m[63:40] == 24'h80_0000);
 		bq_a1   <= (a_m == 64'h8000_0000_0000_0000);
@@ -1843,7 +1856,7 @@ always @(posedge clk) begin
 				pcap_fpt_mode <= e1_cls ? (st ? 2'd1 : (sn ? (dyadic(sh_cmd[6:0]) ? 2'd1 : 2'd0) : 2'd2))
 				                        : ((sh_cmd[5:4] == 2'b10) ? 2'd1 : 2'd0);
 				cap_step      <= 4'd0;
-				begin fst <= F_PCAP; wb_r <= 1'b0; acc_r <= 1'b0; end
+				begin fst <= F_PCAP; wb_r <= 1'b0; acc_r <= 1'b0; pcap_r <= 1'b1; end
 			end
 			else if (frestore_unimp && frestore_resume) begin
 				// The frame, not the current register bank, supplies BOTH operands
@@ -2360,7 +2373,7 @@ always @(posedge clk) begin
 						else           unsupp <= 1'b1;
 					end
 					cap_step <= 4'd0;
-					begin fst <= F_IDLE; wb_r <= 1'b0; acc_r <= 1'b0; end
+					begin fst <= F_IDLE; wb_r <= 1'b0; acc_r <= 1'b0; pcap_r <= 1'b0; end
 				end
 				else cap_step <= cap_step + 4'd1;
 			end
@@ -2899,6 +2912,7 @@ always @(posedge clk) begin
 				reg [1:0]  pr;
 				reg signed [17:0] er, emin, emax;
 				pr = prec_of(r_op);
+				sh_v <= {a_m, grs};
 				// a move started here (mv_st): its exception shadow, the
 				// one form from the working registers (as F_BIN and F_EXEC
 				// record theirs), for every source format
@@ -3020,7 +3034,6 @@ always @(posedge clk) begin
 							begin fst <= F_WB; wb_r <= (F_WB == F_WB); acc_r <= 1'b0; end
 						end
 						else begin
-							sh_v <= {a_m, grs};
 							sh_cnt <= extra[6:0];
 							e_w <= emin;
 							r_pr <= pr;
@@ -3138,15 +3151,19 @@ always @(posedge clk) begin
 				// bit 0 ({int[66:3], G, R, S}; the former 32/16/8/4/2/1
 				// steps composed to the same)
 				if (sh_cnt != 0) sh_v <= shr_out;
-				sh_cnt <= 7'd0;
+				sh_cnt   <= 7'd0;
+				packs_r  <= (sh_ret == F_PACKS);
+				shk_mode <= (sh_ret == F_PACKS) ? ((r_fmt == 3'd1) ? 2'd2 : 2'd1) :
+				            (sh_ret == F_UNFL)  ? ((r_pr == 2'd1) ? 2'd2 :
+				                                   (r_pr == 2'd2) ? 2'd1 : 2'd0) : 2'd0;
 				begin fst <= sh_ret; wb_r <= (sh_ret == F_WB); acc_r <= acc_of(sh_ret); end
 			end
 
 			F_PACKI: begin : f_packi
 				// round and range check the integer store
 				reg  [64:0] mg;
-				reg  [31:0] lo;
-				reg         ovf, hi32, hi16, hi8;
+				reg  [31:0] lo, shk_neg;
+				reg         ovf, hi32, hi16, hi8, up_i;
 				if (sh_cnt == 7'd127) begin
 					// infinity / far out of range: OPERR, saturating to the
 					// SIGN-DEPENDENT extreme (roundAndPackInt32/16/8)
@@ -3160,9 +3177,12 @@ always @(posedge clk) begin
 					// the rounded magnitude; its range checked as it is (an
 					// n-bit signed result holds below 2^(n-1), or exactly
 					// 2^(n-1) when negative), and only the low long word
-					// negated for the store
-					mg = round_up(sh_v[3], sh_v[2], (sh_v[1:0] != 0), pk_neg) ? shk_i : shk;
-					lo = pk_neg ? (32'd0 - mg[31:0]) : mg[31:0];
+					// negated for the store (-(shk + 1) == ~shk avoids chaining
+					// a second 32-bit carry chain after shk_i)
+					up_i    = round_up(sh_v[3], sh_v[2], (sh_v[1:0] != 0), pk_neg);
+					shk_neg = 32'd0 - shk[31:0];
+					mg      = up_i ? shk_i : shk;
+					lo      = pk_neg ? (up_i ? ~shk[31:0] : shk_neg) : mg[31:0];
 					hi32 = (mg[64:32] != 0) || (mg[31] && !(pk_neg && mg[30:0] == 0));
 					hi16 = (mg[64:16] != 0) || (mg[15] && !(pk_neg && mg[14:0] == 0));
 					hi8  = (mg[64:8]  != 0) || (mg[7]  && !(pk_neg && mg[6:0]  == 0));
