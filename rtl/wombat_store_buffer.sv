@@ -68,11 +68,14 @@ reg        accept_ack;
 reg        drain_active;
 reg        direct_active;
 
-reg        q0_instr, q1_instr, q2_instr, q3_instr;
-reg  [1:0] q0_size,  q1_size, q2_size, q3_size;
-reg [31:0] q0_addr,  q1_addr, q2_addr, q3_addr;
-reg [31:0] q0_wdata, q1_wdata, q2_wdata, q3_wdata;
-reg  [2:0] q0_fc,    q1_fc, q2_fc, q3_fc;
+reg  [1:0] q_rp, q_wp;
+reg [69:0] q_mem [0:3];
+wire [69:0] q0_ent   = q_mem[q_rp];
+wire        q0_instr = q0_ent[69];
+wire  [1:0] q0_size  = q0_ent[68:67];
+wire [31:0] q0_addr  = q0_ent[66:35];
+wire [31:0] q0_wdata = q0_ent[34:3];
+wire  [2:0] q0_fc    = q0_ent[2:0];
 
 // Wombat's physical RAM window occupies the low 1 GB. buffer_writes excludes
 // the boot overlay; the remaining address check excludes the fixed ROM window
@@ -147,11 +150,12 @@ always @(posedge clk) begin
 		accept_ack    <= 0;
 		drain_active  <= 0;
 		direct_active <= 0;
-		q0_instr <= 0; q1_instr <= 0; q2_instr <= 0; q3_instr <= 0;
-		q0_size  <= 0; q1_size  <= 0; q2_size <= 0; q3_size <= 0;
-		q0_addr  <= 0; q1_addr  <= 0; q2_addr <= 0; q3_addr <= 0;
-		q0_wdata <= 0; q1_wdata <= 0; q2_wdata <= 0; q3_wdata <= 0;
-		q0_fc    <= 0; q1_fc    <= 0; q2_fc <= 0; q3_fc <= 0;
+		q_rp          <= 2'd0;
+		q_wp          <= 2'd0;
+		q_mem[0]      <= 70'd0;
+		q_mem[1]      <= 70'd0;
+		q_mem[2]      <= 70'd0;
+		q_mem[3]      <= 70'd0;
 	end
 	else if (ce) begin
 		accept_ack <= 0;
@@ -159,123 +163,17 @@ always @(posedge clk) begin
 		// requester has moved on, so no held-request guard is needed
 		if (push) accept_ack <= !s_posted;
 
-        // Four ordered slots; preserve the one-queued-write read bypass rule.
-        case ({push,pop})
-          2'b10: begin
-            case(count)
-              3'd0: begin
-                    q0_instr <= s_instr;
-                    q0_size <= s_size;
-                    q0_addr <= s_addr;
-                    q0_wdata <= s_wdata;
-                    q0_fc <= s_fc;
-              end
-              3'd1: begin
-                    q1_instr <= s_instr;
-                    q1_size <= s_size;
-                    q1_addr <= s_addr;
-                    q1_wdata <= s_wdata;
-                    q1_fc <= s_fc;
-              end
-              3'd2: begin
-                    q2_instr <= s_instr;
-                    q2_size <= s_size;
-                    q2_addr <= s_addr;
-                    q2_wdata <= s_wdata;
-                    q2_fc <= s_fc;
-              end
-              3'd3: begin
-                    q3_instr <= s_instr;
-                    q3_size <= s_size;
-                    q3_addr <= s_addr;
-                    q3_wdata <= s_wdata;
-                    q3_fc <= s_fc;
-              end
-            endcase
-            count <= count + 3'd1;
-          end
-          2'b01: begin
-                    q0_instr <= q1_instr;
-                    q0_size <= q1_size;
-                    q0_addr <= q1_addr;
-                    q0_wdata <= q1_wdata;
-                    q0_fc <= q1_fc;
-                    q1_instr <= q2_instr;
-                    q1_size <= q2_size;
-                    q1_addr <= q2_addr;
-                    q1_wdata <= q2_wdata;
-                    q1_fc <= q2_fc;
-                    q2_instr <= q3_instr;
-                    q2_size <= q3_size;
-                    q2_addr <= q3_addr;
-                    q2_wdata <= q3_wdata;
-                    q2_fc <= q3_fc;
-            count <= count - 3'd1;
-          end
-          2'b11: begin
-            case(count)
-              3'd1: begin
-                    q0_instr <= s_instr;
-                    q0_size <= s_size;
-                    q0_addr <= s_addr;
-                    q0_wdata <= s_wdata;
-                    q0_fc <= s_fc;
-              end
-              3'd2: begin
-                    q0_instr <= q1_instr;
-                    q0_size <= q1_size;
-                    q0_addr <= q1_addr;
-                    q0_wdata <= q1_wdata;
-                    q0_fc <= q1_fc;
-                    q1_instr <= s_instr;
-                    q1_size <= s_size;
-                    q1_addr <= s_addr;
-                    q1_wdata <= s_wdata;
-                    q1_fc <= s_fc;
-              end
-              3'd3: begin
-                    q0_instr <= q1_instr;
-                    q0_size <= q1_size;
-                    q0_addr <= q1_addr;
-                    q0_wdata <= q1_wdata;
-                    q0_fc <= q1_fc;
-                    q1_instr <= q2_instr;
-                    q1_size <= q2_size;
-                    q1_addr <= q2_addr;
-                    q1_wdata <= q2_wdata;
-                    q1_fc <= q2_fc;
-                    q2_instr <= s_instr;
-                    q2_size <= s_size;
-                    q2_addr <= s_addr;
-                    q2_wdata <= s_wdata;
-                    q2_fc <= s_fc;
-              end
-              3'd4: begin
-                    q0_instr <= q1_instr;
-                    q0_size <= q1_size;
-                    q0_addr <= q1_addr;
-                    q0_wdata <= q1_wdata;
-                    q0_fc <= q1_fc;
-                    q1_instr <= q2_instr;
-                    q1_size <= q2_size;
-                    q1_addr <= q2_addr;
-                    q1_wdata <= q2_wdata;
-                    q1_fc <= q2_fc;
-                    q2_instr <= q3_instr;
-                    q2_size <= q3_size;
-                    q2_addr <= q3_addr;
-                    q2_wdata <= q3_wdata;
-                    q2_fc <= q3_fc;
-                    q3_instr <= s_instr;
-                    q3_size <= s_size;
-                    q3_addr <= s_addr;
-                    q3_wdata <= s_wdata;
-                    q3_fc <= s_fc;
-              end
-            endcase
-          end
-          default: begin end
-        endcase
+		// Four ordered circular slots; preserve the one-queued-write read bypass rule.
+		if (push) begin
+			q_mem[q_wp] <= {s_instr, s_size, s_addr, s_wdata, s_fc};
+			q_wp        <= q_wp + 2'd1;
+		end
+		if (pop) q_rp <= q_rp + 2'd1;
+		case ({push, pop})
+			2'b10: count <= count + 3'd1;
+			2'b01: count <= count - 3'd1;
+			default: ;
+		endcase
 
 		// a passing read eligible in the same cycle wins over the drain of
 		// the one queued write (the CPU waits on the read, not the write);
