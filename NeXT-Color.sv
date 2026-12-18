@@ -254,7 +254,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(0), .VDNUM(7)) hps_io
 	.sd_rd({nv_sd_rd, 1'b0, fsd_rd, {4{sd_rd}} & scsi_onehot}),
 	.sd_wr({nv_sd_wr, 1'b0, fsd_wr, {4{sd_wr}} & scsi_onehot}),
 	.sd_ack(sd_ack_v),
-	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, sd_blk_cnt, 6'd0, 6'd0, 6'd0}),
+	.sd_blk_cnt('{sd_blk_cnt, sd_blk_cnt, sd_blk_cnt, sd_blk_cnt, 6'd0, 6'd0, 6'd0}),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
 	.sd_buff_din('{sd_buff_din, sd_buff_din, sd_buff_din, sd_buff_din, fsd_buff_din, 8'd0, nv_sd_din}),
