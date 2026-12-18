@@ -64,6 +64,8 @@ module ap68040_fpif
 	input  logic [15:0] bw,             // (CHK's words: registers, no mux)
 	input  logic [15:0] dw_a,           // the same words of the uop entering
 	input  logic [15:0] dw_b,           // EX (DC2's), and EX not holding
+	input  logic  [3:0] dw_sub,         // DC2's sub-op and fuse flag, pre-decoded
+	input  logic        dw_fuse,        // into 1-hot flops on dw_ld for fp_hold
 	input  logic        dw_ld,          // (DC2 moving on or EX emptying: the
 	                                    // decode is of the uop EX has next)
 	input  logic [31:0] latch,
@@ -398,9 +400,30 @@ function automatic logic [5:0] chk_dec(input logic [15:0] ow, input logic [15:0]
 	           (ow[15:6] == 10'b1111_0010_01)};
 endfunction
 logic [5:0] cq;                 // chk_dec of the uop in EX (CHK's words)
+logic       fc_chk_q, fc_disp_q, fc_get_q, fc_end_q, fc_crr_q;
+logic       fc_list_q, fc_mvr_q, fc_sv0_q, fc_svw_q, fc_rs0_q, fc_eal_q, fuse_q;
 always_ff @(posedge clk)
-	if (!nreset) cq <= '0;
-	else if (dw_ld) cq <= chk_dec(dw_b, dw_a);
+	if (!nreset) begin
+		cq <= '0;
+		fc_chk_q <= 1'b0; fc_disp_q <= 1'b0; fc_get_q <= 1'b0; fc_end_q <= 1'b0;
+		fc_crr_q <= 1'b0; fc_list_q <= 1'b0; fc_mvr_q <= 1'b0; fc_sv0_q <= 1'b0;
+		fc_svw_q <= 1'b0; fc_rs0_q  <= 1'b0; fc_eal_q <= 1'b0; fuse_q   <= 1'b0;
+	end
+	else if (dw_ld) begin
+		cq        <= chk_dec(dw_b, dw_a);
+		fc_chk_q  <= (dw_sub == FC_CHK);
+		fc_disp_q <= (dw_sub == FC_DISP);
+		fc_get_q  <= (dw_sub == FC_GET);
+		fc_end_q  <= (dw_sub == FC_END);
+		fc_crr_q  <= (dw_sub == FC_CRR);
+		fc_list_q <= (dw_sub == FC_LIST);
+		fc_mvr_q  <= (dw_sub == FC_MVR);
+		fc_sv0_q  <= (dw_sub == FC_SV0);
+		fc_svw_q  <= (dw_sub == FC_SVW);
+		fc_rs0_q  <= (dw_sub == FC_RS0);
+		fc_eal_q  <= (dw_sub == FC_EAL);
+		fuse_q    <= dw_fuse;
+	end
 wire chk_x   = cq[5];
 wire chk_ill = cq[4];
 wire chk_un  = cq[3];
@@ -574,10 +597,28 @@ always_ff @(posedge clk)
 wire [31:0] get_w1 = get_from_fm ? f_fmrd[63:32] : f_dout[63:32];
 wire [31:0] get_w2 = get_from_fm ? (mv_rev ? f_fmrd[95:64] : f_fmrd[31:0]) : f_dout[31:0];
 
+logic        hold_ref;
 logic [31:0] res_g;            // the result as the hold logic forms it (checked, then unused)
 logic [31:0] xaddr_g;          // exception address as the hold logic forms it (checked, then unused)
+
+// Dedicated 2-LUT hold cone driven by dedicated 1-hot fc_*_q flops (keeps
+// high-fanout ex_u.cond[3:0] and the xvec/res_g mux tree off stall_ex).
+wire hold_nosafe = !safe && !(fc_get_q || (fc_end_q && !sx_v && !fsr_q));
+wire hold_chk    = fc_chk_q && (fuse_q ? (go ? ((fresh && !f_pdone) ||
+                                                (!f_unimp && !f_unsupp && !f_excreq && !fx_q && !(f_accepted || f_done || f_pdone)))
+                                             : ((bg && !f_end) || (!chk_pend && !chk_x)))
+                                       : (bg && !f_end));
+wire hold_disp   = fc_disp_q && ((ext_q[15:13] == 3'b011) ? !done_q
+                                                          : !(go && (f_unimp || f_unsupp || f_excreq || fx_q || f_accepted || f_done || f_pdone)));
+wire hold_other  = (fc_crr_q && !crr_wait) || (fc_list_q && ext_q[11] && !ld_ok) ||
+                   (fc_mvr_q && !mvr_wait) || (fc_sv0_q && bg) ||
+                   (fc_svw_q && !svw_wait) || (fc_rs0_q && (bg || !ld_ok));
+assign hold = ex_v && (hold_nosafe ||
+                       (f_pbusy && !(fc_chk_q || fc_eal_q || fc_disp_q || fc_get_q)) ||
+                       hold_chk || hold_disp || hold_other);
+
 always_comb begin
-	hold    = 1'b0;
+	hold_ref = 1'b0;
 	res_g   = 32'd0;
 	dkill   = 1'b0;
 	taken   = 1'b0;
@@ -588,12 +629,12 @@ always_comb begin
 	xcommit = 1'b0;
 	st_kill = sx_kill;
 	if (ex_v) begin
-		if (!safe && !nosafe) hold = 1'b1;
+		if (!safe && !nosafe) hold_ref = 1'b1;
 		// FPU state (registers, FPSR, condition codes, control registers,
 		// frames) is current only once the pipelined operations complete:
 		// only a new operation (CHK, EAL, DISP) goes ahead of them
 		else if (f_pbusy && !(sub == FC_CHK || sub == FC_EAL || sub == FC_DISP || sub == FC_GET))
-			hold = 1'b1;
+			hold_ref = 1'b1;
 		else case (sub)
 			FC_CHK: begin
 				// the released operation completing this cycle without an
@@ -602,7 +643,7 @@ always_comb begin
 				// the FPU sees it now: done at once if it went into the
 				// pipeline (pdone: the registered done of this cycle may be
 				// a released operation's, which fresh masks)
-				if (fuse && go && fresh && !f_pdone) hold = 1'b1;
+				if (fuse && go && fresh && !f_pdone) hold_ref = 1'b1;
 				else if (fuse && go) begin
 					// dispatched (below): DISP's outcome
 					if (f_unimp) begin
@@ -614,9 +655,9 @@ always_comb begin
 						xaddr_g = 32'd0; xcommit = 1'b1;
 					end
 					else if (f_excreq || fx_q) ;   // pending: the instruction completes
-					else if (!(f_accepted || f_done || f_pdone)) hold = 1'b1;
+					else if (!(f_accepted || f_done || f_pdone)) hold_ref = 1'b1;
 				end
-				else if (bg && !f_end) hold = 1'b1;
+				else if (bg && !f_end) hold_ref = 1'b1;
 				else if (chk_pend) begin
 					xvec = pend_vec;
 				end
@@ -624,21 +665,21 @@ always_comb begin
 					xvec = chk_ill ? VEC_ILL : VEC_FLINE;
 					if (chk_un) begin xfmt = 4'd2; xnext = 1'b1; end
 				end
-				else if (fuse) hold = 1'b1;    // dispatching this cycle
+				else if (fuse) hold_ref = 1'b1;    // dispatching this cycle
 			end
 			FC_DISP: begin
-				if (ocl == 3'b011) begin
+				if (ext_q[15:13] == 3'b011) begin
 					// a store: its outcome first; its exception comes from END
-					if (!done_q) hold = 1'b1;
-					if (ea_dn) begin
-						case (fmt)
+					if (!done_q) hold_ref = 1'b1;
+					if (opw_q[5:3] == 3'd0) begin
+						case (ext_q[12:10])
 							3'd4:    res_g = {bv[31:16], f_dout[95:80]};
 							3'd6:    res_g = {bv[31:8], f_dout[95:88]};
 							default: res_g = f_dout[95:64];
 						endcase
 						dkill = sx_kill;
 					end
-					else case (fmt)
+					else case (ext_q[12:10])
 						3'd4:    res_g = {16'd0, f_dout[95:80]};
 						3'd6:    res_g = {24'd0, f_dout[95:88]};
 						default: res_g = f_dout[95:64];
@@ -653,7 +694,7 @@ always_comb begin
 					xaddr_g = eav ? eaa : 32'd0; xcommit = 1'b1;
 				end
 				else if (go && (f_excreq || fx_q)) ;   // pending: the instruction completes
-				else if (!(go && (f_accepted || f_done || f_pdone))) hold = 1'b1;
+				else if (!(go && (f_accepted || f_done || f_pdone))) hold_ref = 1'b1;
 			end
 			FC_GET: res_g = (imm[1:0] == 2'd1) ? get_w1 : get_w2;
 			FC_END: begin
@@ -665,16 +706,16 @@ always_comb begin
 			FC_CRR: begin
 				res_g = f_crrd;
 				dkill = !cr_slots[imm[1:0]];
-				if (!crr_wait) hold = 1'b1;
+				if (!crr_wait) hold_ref = 1'b1;
 			end
 			FC_LIST: begin
 				// a list in Dn: its adjustment registered first (ld_q)
-				if (ext_q[11] && !ld_ok) hold = 1'b1;
-				else res_g = (ea_pd) ? -{25'd0, l_bytes} : {25'd0, l_bytes};
+				if (ext_q[11] && !ld_ok) hold_ref = 1'b1;
+				else res_g = ext_q[11] ? ld_q : lst_q;
 			end
 			FC_MVR: begin
 				res_g = mv_rev ? f_fmrd[31:0] : f_fmrd[95:64];
-				if (!mvr_wait) hold = 1'b1;
+				if (!mvr_wait) hold_ref = 1'b1;
 			end
 			FC_COND, FC_DBCC: begin
 				logic [5:0] pred;
@@ -696,20 +737,20 @@ always_comb begin
 				else res_g = {bv[31:8], {8{c}}};      // FScc
 			end
 			FC_SV0: begin
-				if (bg) hold = 1'b1;
+				if (bg) hold_ref = 1'b1;
 				else if (pend && !s_unimp) begin
 					// frameless fallback: an earlier FSAVE already took the
 					// pending exception's frame
 					xvec = pend_vec;
 				end
-				res_g = ea_pd ? -{25'd0, kbytes(sv_now)} : {25'd0, kbytes(sv_now)};
+				res_g = (opw_q[5:3] == 3'd4) ? -{25'd0, kbytes(sv_now)} : {25'd0, kbytes(sv_now)};
 			end
 			FC_SVW: begin
 				res_g = svw_word;
-				if (sv_need_ram && !svw_wait) hold = 1'b1;
+				if (!svw_wait) hold_ref = 1'b1;
 			end
 			FC_RS0: begin
-				if (bg || !ld_ok) hold = 1'b1;
+				if (bg || !ld_ok) hold_ref = 1'b1;
 				else begin
 					res_g = {25'd0, kbytes(rs_kind_of(av))};
 					// an unknown frame is a format error at the FRESTORE
@@ -720,6 +761,14 @@ always_comb begin
 		endcase
 	end
 end
+
+// synthesis translate_off
+always_ff @(posedge clk)
+	if (nreset && ex_v && hold != hold_ref) begin
+		$display("FAIL: fpif 1-hot hold %b != hold_ref %b (sub %0d)", hold, hold_ref, sub);
+		$finish;
+	end
+// synthesis translate_on
 
 // synthesis translate_off
 always_ff @(posedge clk)
@@ -825,11 +874,11 @@ always_comb begin
 			n_fmt   = fmt;
 		end
 		FC_DISP: if (!go) begin
-			n_srcr  = (ocl == 3'b011) ? ext[9:7] : ext[12:10];
-			n_dstr  = ext[9:7];
-			n_class = ocl;
-			n_opm   = opm;
-			n_fmt   = fmt;
+			n_srcr  = (ext_q[15:13] == 3'b011) ? ext_q[9:7] : ext_q[12:10];
+			n_dstr  = ext_q[9:7];
+			n_class = ext_q[15:13];
+			n_opm   = ext_q[6:0];
+			n_fmt   = ext_q[12:10];
 		end
 		FC_MVR: if (!mvr_wait) n_srcr = cur_reg;
 		default: ;
@@ -872,7 +921,7 @@ always_ff @(posedge clk) begin
 		// the operation in EX (a fused CHK, or a DISP that is not a store):
 		// its enabled exception likewise pends, with the frame prepared
 		if (ex_v && go && !bg && f_excreq &&
-		    ((sub == FC_CHK && fuse) || (sub == FC_DISP && ocl != 3'b011))) begin
+		    ((sub == FC_CHK && fuse) || (sub == FC_DISP && ext_q[15:13] != 3'b011))) begin
 			pend      <= 1'b1;
 			pend_vec  <= f_excvec;
 			f_pendcap <= 1'b1;
@@ -944,10 +993,10 @@ always_ff @(posedge clk) begin
 					f_req   <= 1'b1;
 					f_iawe  <= 1'b1;
 					f_iapc  <= pc;
-					f_din   <= din_of(fmt, av, bv, latch);
-					f_dnice <= nice_mem(din_of(fmt, av, bv, latch), fmt);
+					f_din   <= din_of(ext_q[12:10], av, bv, latch);
+					f_dnice <= nice_mem(din_of(ext_q[12:10], av, bv, latch), ext_q[12:10]);
 				end
-				else if (ocl == 3'b011) begin
+				else if (ext_q[15:13] == 3'b011) begin
 					if (f_unimp || f_unsupp || f_done) begin
 						done_q      <= 1'b1;
 						get_from_fm <= 1'b0;
@@ -958,7 +1007,7 @@ always_ff @(posedge clk) begin
 					end
 					else if (f_unsupp) begin
 						sx_v <= 1'b1; sx_vec <= VEC_UNSUP; sx_fmt <= 4'd3;
-						sx_addr <= ea_dn ? 32'd0 : eaa; sx_kill <= 1'b1;
+						sx_addr <= (opw_q[5:3] == 3'd0) ? 32'd0 : eaa; sx_kill <= 1'b1;
 					end
 					else if (f_done && f_excreq) begin
 						// an enabled SNAN/OPERR integer store writes nothing;
@@ -968,9 +1017,9 @@ always_ff @(posedge clk) begin
 						// takes (table 9-16, opclass 011)
 						f_pendcap <= 1'b1;
 						sx_v <= 1'b1; sx_vec <= f_excvec; sx_fmt <= 4'd3;
-						sx_addr <= ea_dn ? 32'd0 : eaa;
+						sx_addr <= (opw_q[5:3] == 3'd0) ? 32'd0 : eaa;
 						sx_kill <= (f_excvec == VEC_SNAN || f_excvec == VEC_OPERR) &&
-						           (fmt == 3'd0 || fmt == 3'd4 || fmt == 3'd6);
+						           (ext_q[12:10] == 3'd0 || ext_q[12:10] == 3'd4 || ext_q[12:10] == 3'd6);
 					end
 				end
 				else if (adv && f_accepted && !f_done && !f_excreq) bg <= 1'b1;
@@ -1054,7 +1103,7 @@ always_ff @(posedge clk) begin
 				// frameless fallback was taken as this uop's exception
 				pend <= 1'b0;
 			end
-			FC_SVW: if (sv_need_ram) begin
+			FC_SVW: begin
 				if (!svw_wait) svw_wait <= 1'b1;
 				else if (adv)  svw_wait <= 1'b0;
 			end

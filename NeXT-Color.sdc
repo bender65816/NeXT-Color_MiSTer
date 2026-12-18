@@ -16,7 +16,7 @@ set_clock_groups -asynchronous -group [get_clocks {emu|pllv|*|divclk}]
 set_false_path -to [get_keepers {*_meta*}]
 
 # ----------------------------------------------------------------------------
-# The AP68040 on clk_cpu (56 MHz, 2 x clk_sys, same PLL, aligned edges).
+# The AP68040 on clk_cpu (58 MHz, 2 x clk_sys, same PLL, aligned edges).
 # rtl/next_ap68040.sv runs the core's bus, its transfer FSM, the store buffer
 # and the snoop presenter on clk_cpu under bclk_en, which is high only in the
 # clk_cpu cycles that end on a clk_sys edge.  Every register that talks to
@@ -52,6 +52,14 @@ if {$ntc_cpu_clk ne "" && $ntc_sys_clk ne ""} {
 	# the phase detector: clk_sys's toggle seen on the very next clk_cpu edge
 	set_multicycle_path -from [get_registers {*|cpu|g_bclk.ph_sys}] -to [get_clocks $ntc_cpu_clk] -setup -end 1
 	set_multicycle_path -from [get_registers {*|cpu|g_bclk.ph_sys}] -to [get_clocks $ntc_cpu_clk] -hold  -end 0
+	# bus-rate (bclk_en) registers on clk_cpu: BIU bus pins and next_ap68040's
+	# bus adapter & store buffer only launch and capture on bclk_en (every 2nd clk_cpu)
+	set ntc_bclk_src [get_registers {*|cpu|cpu|biu|a_o[*] *|cpu|cpu|biu|siz[*] *|cpu|cpu|biu|tt[*] *|cpu|cpu|biu|tm[*] *|cpu|cpu|biu|ts_n *|cpu|cpu|biu|rw_n *|cpu|cpu|biu|d_o[*] *|next_ap68040:cpu|cst[*] *|next_ap68040:cpu|xa[*] *|next_ap68040:cpu|xsiz[*] *|next_ap68040:cpu|xrd *|next_ap68040:cpu|xcode *|next_ap68040:cpu|xfc[*] *|next_ap68040:cpu|beat[*] *|next_ap68040:cpu|xlast *|next_ap68040:cpu|xpost *|next_ap68040:cpu|wb_cap *|next_ap68040:cpu|ta_n *|next_ap68040:cpu|store_buffer|*}]
+	set ntc_bclk_dst [get_registers {*|next_ap68040:cpu|lq[*] *|next_ap68040:cpu|d_i[*] *|next_ap68040:cpu|ta_n *|next_ap68040:cpu|tea_n *|next_ap68040:cpu|tci_n *|next_ap68040:cpu|avec_n *|next_ap68040:cpu|cst[*] *|next_ap68040:cpu|xa[*] *|next_ap68040:cpu|xsiz[*] *|next_ap68040:cpu|xrd *|next_ap68040:cpu|xcode *|next_ap68040:cpu|xfc[*] *|next_ap68040:cpu|beat[*] *|next_ap68040:cpu|xlast *|next_ap68040:cpu|xpost *|next_ap68040:cpu|wb_cap *|next_ap68040:cpu|fill_stb *|next_ap68040:cpu|fill_line[*] *|next_ap68040:cpu|store_buffer|*}]
+	if {[get_collection_size $ntc_bclk_src] > 0 && [get_collection_size $ntc_bclk_dst] > 0} {
+		set_multicycle_path -from $ntc_bclk_src -to $ntc_bclk_dst -setup -end 2
+		set_multicycle_path -from $ntc_bclk_src -to $ntc_bclk_dst -hold  -end 1
+	}
 } else {
 	post_message -type critical_warning "NeXT-Color.sdc: clk_cpu/clk_sys not found; CPU2X paths are not constrained as multicycle"
 }
@@ -59,10 +67,10 @@ if {$ntc_cpu_clk ne "" && $ntc_sys_clk ne ""} {
 # ----------------------------------------------------------------------------
 # External MiSTer SDR SDRAM (rtl/sdram.sv, phase-shifted outclk_3 -> SDRAM_CLK)
 # ----------------------------------------------------------------------------
-# outclk_3 (clk_ram_ph) lags clk_ram (outclk_1) by +4.762 ns (+144 deg = 8 VCO
-# half-taps @ 840 MHz) and drives SDRAM_CLK via altddio_out (datain_h=1, l=0),
-# giving +4.76 ns command/write setup across 128 MB dual-rank nCS inverters and
-# a 7.14 ns CL=2 read capture window into FAST_INPUT_REGISTER dout[*].
+# outclk_3 (clk_ram_ph) lags clk_ram (outclk_1) by +4.598 ns (+144 deg = 8 VCO
+# half-taps @ 870 MHz) and drives SDRAM_CLK via altddio_out (datain_h=1, l=0),
+# giving +4.60 ns command/write setup across 128 MB dual-rank nCS inverters and
+# a 6.90 ns CL=2 read capture window into FAST_INPUT_REGISTER dout[*].
 # All SDRAM_* registers are locked in dedicated I/O silicon (sys/sys.tcl
 # FAST_INPUT_REGISTER / FAST_OUTPUT_REGISTER / FAST_OUTPUT_ENABLE_REGISTER),
 # so cut un-routable external pad paths to keep Fitter effort on fabric timing.
