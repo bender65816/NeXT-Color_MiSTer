@@ -134,6 +134,7 @@ module tc_scsi #(
 	input      [63:0] img_size,
 	output      [2:0] sd_unit,
 	output     [31:0] sd_lba,
+	output      [5:0] sd_blk_cnt,
 	output            sd_rd,
 	output reg        sd_wr,
 	input             sd_ack_in,
@@ -288,9 +289,10 @@ reg        win_act;              // a window transfer owns the CD-ROM slot
 reg        sd_abort_wait;        // wait for a still-asserted ack after reset/select
 reg        fg_sd_rd;             // foreground HPS block read request
 
-// Dual-bank (2 x 512 B in one 1024 x 8 SDP M10K) ping-pong read-ahead & 2-way
-// LRU sector cache.  While TDMA/PIO drains db_bank, pf_state prefetches the
-// active READ(6/10/12) command's next sector into ~db_bank in parallel.
+// Dual-bank (2 x 4 KB = 2 x 8 sectors in 8192 x 8 SDP M10K = 8 M10Ks)
+// multi-block hps_io sd_blk_cnt burst read-ahead & 2-way LRU track cache.
+// A multi-sector READ(6/10/12) fetches up to 8 sectors (4 KB) per HPS burst
+// into db_bank while pf_state prefetches the next 8-sector burst into ~db_bank.
 localparam [1:0] PF_IDLE = 2'd0, PF_GO = 2'd1, PF_ACK = 2'd2;
 (* syn_encoding = "user" *) reg [1:0] pf_state;
 reg        pf_rd;
@@ -298,12 +300,16 @@ reg        pf_bank;
 reg        pf_discard;
 reg  [2:0] pf_unit;
 reg [31:0] pf_lba;
+reg  [3:0] pf_cnt;
+reg  [3:0] fg_cnt;
 wire       pf_busy = (pf_state != PF_IDLE);
 
 reg        db_bank;
+reg  [2:0] db_sub;
 reg  [1:0] cache_valid;
 reg  [2:0] cache_unit [0:1];
 reg [31:0] cache_lba  [0:1];
+reg  [3:0] cache_cnt  [0:1];
 
 assign sd_rd = fg_sd_rd | pf_rd;
 wire [1:0] t_uidx = uidx(t_unit);
@@ -359,12 +365,13 @@ reg  [1:0] flush_left;          // words of the pump after the current one
 //----------------------------------------------------------------------------
 
 //----------------------------------------------------------------------------
-// data buffer: two 512-byte banks (1024 x 8 simple dual-port M10K = 1 M10K),
-// supporting concurrent background read-ahead into ~db_bank while TDMA/PIO
-// drains db_bank, plus 2-way LRU sector caching and command responses.
+// data buffer: two 4 KB (8-sector) banks (8192 x 8 simple dual-port M10K =
+// 8 M10Ks), supporting multi-block sd_blk_cnt HPS bursts, concurrent background
+// 4 KB read-ahead into ~db_bank while TDMA/PIO drains db_bank, 2-way 8-sector
+// LRU track caching, and single-block command responses.
 //----------------------------------------------------------------------------
 
-(* ramstyle = "M10K" *) reg  [7:0] dbuf [0:1023];
+(* ramstyle = "M10K" *) reg  [7:0] dbuf [0:8191];
 reg  [7:0] db_q;
 
 reg  [9:0] buf_pos, buf_limit;
@@ -505,11 +512,46 @@ reg  [8:0] gap_us;
 
 reg        sd_read_owned;
 assign sd_lba = pf_busy ? pf_lba : win_act ? win_lba : lba;
+wire [3:0] fg_cnt_m1 = fg_cnt - 4'd1;
+wire [3:0] pf_cnt_m1 = pf_cnt - 4'd1;
+assign sd_blk_cnt = pf_busy ? {2'b00, pf_cnt_m1} :
+                    (!win_act && ((xst == X_SD_RD_GO) || (xst == X_SD_RD_ACK))) ? {2'b00, fg_cnt_m1} :
+                    6'd0;
 
-wire       cache_hit0 = cache_valid[0] && (cache_unit[0] == t_unit) && (cache_lba[0] == lba);
-wire       cache_hit1 = cache_valid[1] && (cache_unit[1] == t_unit) && (cache_lba[1] == lba);
-wire       cache_hit  = (cache_hit0 || cache_hit1) && !t_ejected;
-wire       miss_bank  = cache_valid[db_bank] ? ~db_bank : db_bank;
+function automatic [3:0] calc_burst;
+	input [31:0] req_rem;
+	input [31:0] max_blks;
+	input [31:0] start_lba;
+	reg   [31:0] img_rem;
+	reg   [3:0]  c_req, c_img;
+	begin
+		img_rem    = max_blks - start_lba;
+		c_req      = (req_rem >= 32'd8) ? 4'd8 : req_rem[3:0];
+		c_img      = (img_rem >= 32'd8) ? 4'd8 : img_rem[3:0];
+		calc_burst = (c_req < c_img) ? c_req : c_img;
+	end
+endfunction
+
+wire  [3:0] in_cur_bank  = (cache_valid[db_bank] && (cache_unit[db_bank] == t_unit))
+                           ? (cache_cnt[db_bank] - 4'd1 - {1'b0, db_sub})
+                           : 4'd0;
+wire        pf_has_more  = (blockcounter > {28'd0, in_cur_bank});
+wire [31:0] pf_next_lba  = lba + {28'd0, in_cur_bank};
+wire [31:0] pf_rem_req   = blockcounter - {28'd0, in_cur_bank};
+wire        burst_use_fg = (xst == X_RD_SECT);
+wire [31:0] probe_lba    = burst_use_fg ? lba : pf_next_lba;
+wire [31:0] cache_diff0  = probe_lba - cache_lba[0];
+wire [31:0] cache_diff1  = probe_lba - cache_lba[1];
+wire        cache_hit0   = cache_valid[0] && (cache_unit[0] == t_unit) &&
+                           (cache_diff0[31:3] == 29'd0) && ({1'b0, cache_diff0[2:0]} < cache_cnt[0]);
+wire        cache_hit1   = cache_valid[1] && (cache_unit[1] == t_unit) &&
+                           (cache_diff1[31:3] == 29'd0) && ({1'b0, cache_diff1[2:0]} < cache_cnt[1]);
+wire        cache_hit    = (cache_hit0 || cache_hit1) && !t_ejected;
+wire        miss_bank    = cache_valid[db_bank] ? ~db_bank : db_bank;
+wire        pf_hit_other = db_bank ? cache_hit0 : cache_hit1;
+wire  [3:0] shared_burst = calc_burst(burst_use_fg ? blockcounter : pf_rem_req,
+                                      img_blocks,
+                                      probe_lba);
 
 //----------------------------------------------------------------------------
 // disk image mount and geometry (cylinders = blocks/128, rounded up).
@@ -583,8 +625,9 @@ wire hit_dmactl = (addr == 4'h8) && be[3];     // +$20
 
 // hps_io's buffer address is wider than one block (multi-block transfers
 // on other slots share the stream); this engine moves single blocks.
-wire [8:0] sd_baddr = sd_buff_addr[8:0];
-wire       sd_bhigh = |sd_buff_addr[13:9];
+wire [8:0]  sd_baddr       = sd_buff_addr[8:0];
+wire        sd_bhigh       = |sd_buff_addr[13:9];
+wire        sd_bhigh_multi = |sd_buff_addr[13:12];
 
 // The buffer bus from the host is one stream shared by every image slot.
 // sd_ack identifies the owner at the start, then sd_read_owned covers the
@@ -606,14 +649,15 @@ reg  [8:0] eng_addr;
 reg  [7:0] eng_wd;
 
 // while the floppy owns the channel the engine addresses its buffer
-wire fdma = flp_select & flp_active;
-wire       eng_db_we = eng_we & ~fdma;
-wire       db_we     = (in_pf_rd | in_sd_rd) ? (sd_buff_wr & ~sd_bhigh) : eng_db_we;
-wire [9:0] db_waddr  = in_pf_rd ? {pf_bank, sd_baddr} :
-                       in_sd_rd ? {db_bank, sd_baddr} :
-                                  {db_bank, eng_addr};
-wire [7:0] db_wd     = (in_pf_rd | in_sd_rd) ? sd_buff_dout : eng_wd;
-wire [9:0] db_raddr  = {db_bank, in_sd_wr ? sd_baddr : eng_addr};
+wire        fdma       = flp_select & flp_active;
+wire        eng_db_we  = eng_we & ~fdma;
+wire        rd_bhigh   = (in_sd_rd && win_act) ? sd_bhigh : sd_bhigh_multi;
+wire        db_we      = (in_pf_rd | in_sd_rd) ? (sd_buff_wr & ~rd_bhigh) : eng_db_we;
+wire [12:0] db_waddr   = in_pf_rd ? {pf_bank, sd_buff_addr[11:0]} :
+                         in_sd_rd ? {db_bank, win_act ? {3'd0, sd_baddr} : sd_buff_addr[11:0]} :
+                                    {db_bank, db_sub, eng_addr};
+wire  [7:0] db_wd      = (in_pf_rd | in_sd_rd) ? sd_buff_dout : eng_wd;
+wire [12:0] db_raddr   = {db_bank, in_sd_wr ? {3'd0, sd_baddr} : {db_sub, eng_addr}};
 
 wire [7:0] eng_q  = fdma ? flp_bq : db_q;
 assign flp_addr   = {1'b0, eng_addr};
@@ -1414,11 +1458,12 @@ always @(posedge clk) begin
 		fg_sd_rd <= 0; sd_wr <= 0;
 		sd_read_owned <= 0;
 		pf_state <= PF_IDLE; pf_rd <= 0; pf_bank <= 0; pf_discard <= 0;
-		pf_unit <= 0; pf_lba <= 0;
-		db_bank <= 0;
+		pf_unit <= 0; pf_lba <= 0; pf_cnt <= 4'd1; fg_cnt <= 4'd1;
+		db_bank <= 0; db_sub <= 3'd0;
 		cache_valid <= 2'b00;
-		cache_unit[0] <= 0; cache_unit[1] <= 0;
-		cache_lba[0] <= 0;  cache_lba[1] <= 0;
+		cache_unit[0] <= 0;   cache_unit[1] <= 0;
+		cache_lba[0] <= 0;    cache_lba[1] <= 0;
+		cache_cnt[0] <= 4'd1; cache_cnt[1] <= 4'd1;
 		ch_req <= 0; ch_we <= 0; ch_wdata <= 0;
 		ack <= 0; rdata <= 0;
 		eng_we <= 0; eng_addr <= 0; eng_wd <= 0;
@@ -1434,20 +1479,22 @@ always @(posedge clk) begin
 		if (sd_abort_wait && !sd_ack_in) sd_abort_wait <= 0;
 		if (eng_db_we) cache_valid[db_bank] <= 1'b0;
 
-		// Background sequential read-ahead FSM: while TDMA/PIO drains db_bank,
-		// prefetch the active READ(6/10/12) command's next sector into ~db_bank.
+		// Background multi-block read-ahead FSM: while TDMA/PIO drains db_bank,
+		// prefetch up to 8 uncached sectors (4 KB) of the active READ(6/10/12)
+		// command into ~db_bank in a single hps_io sd_blk_cnt burst.
 		case (pf_state)
 			PF_IDLE: begin
 				if (cmd_busy && !flp_active && buf_disk && (phase == PHASE_DI) &&
-				    (buf_pos < buf_limit) && (blockcounter != 32'd0) &&
-				    lba_in_range && !t_ejected && !cache_hit &&
+				    (buf_pos < buf_limit) && pf_has_more &&
+				    (pf_next_lba < img_blocks) && !t_ejected && !pf_hit_other &&
 				    !fg_sd_rd && !sd_wr && !sd_read_owned && !win_act &&
 				    (cd_rst_io == 2'd0) && !sd_hold && !sd_abort_wait) begin
 					pf_state   <= PF_GO;
 					pf_rd      <= 1'b1;
 					pf_bank    <= ~db_bank;
 					pf_unit    <= t_unit;
-					pf_lba     <= lba;
+					pf_lba     <= pf_next_lba;
+					pf_cnt     <= shared_burst;
 					pf_discard <= 1'b0;
 					cache_valid[~db_bank] <= 1'b0;
 				end
@@ -1465,6 +1512,7 @@ always @(posedge clk) begin
 						cache_valid[pf_bank] <= 1'b1;
 						cache_unit[pf_bank]  <= pf_unit;
 						cache_lba[pf_bank]   <= pf_lba;
+						cache_cnt[pf_bank]   <= pf_cnt;
 					end
 				end
 			end
@@ -1610,6 +1658,7 @@ always @(posedge clk) begin
 			// without an identify message the LUN comes from the CDB
 			if (!sel_atn) t_lun <= cdb1[7:5];
 			t_message <= 8'h00;              // MSG_COMPLETE
+			db_sub <= 3'd0;
 			xst <= X_POSTCMD;
 			case (cdb0)
 				8'h12: begin                 // INQUIRY (lun independent)
@@ -2025,6 +2074,7 @@ always @(posedge clk) begin
 			end
 			else if (!sd_hold && !sd_abort_wait && !win_act) begin
 				cache_valid[db_bank] <= 1'b0;
+				db_sub <= 3'd0;
 				fg_sd_rd <= 1;
 				win_act <= 1;
 				win_len <= 0;
@@ -2130,6 +2180,7 @@ always @(posedge clk) begin
 			end
 			else if (cache_hit) begin
 				db_bank <= cache_hit1;
+				db_sub  <= cache_hit1 ? cache_diff1[2:0] : cache_diff0[2:0];
 				buf_pos <= 0;
 				buf_limit <= 10'd512;
 				t_status <= STAT_GOOD;
@@ -2143,6 +2194,8 @@ always @(posedge clk) begin
 			end
 			else if (!pf_busy) begin
 				db_bank <= miss_bank;
+				db_sub  <= 3'd0;
+				fg_cnt  <= shared_burst;
 				cache_valid[miss_bank] <= 1'b0;
 				xst <= X_SD_RD_GO;
 			end
@@ -2163,6 +2216,8 @@ always @(posedge clk) begin
 				cache_valid[db_bank] <= 1'b1;
 				cache_unit[db_bank]  <= t_unit;
 				cache_lba[db_bank]   <= lba;
+				cache_cnt[db_bank]   <= fg_cnt;
+				db_sub <= 3'd0;
 				buf_pos <= 0;
 				buf_limit <= 10'd512;
 				t_status <= STAT_GOOD;
