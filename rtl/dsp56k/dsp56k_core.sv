@@ -46,7 +46,7 @@
 //     left unchanged (reverse-carry add of 0).  Hatari sets bit 16 of the
 //     register (an impossible 17-bit value).
 //   - Undefined opcodes and illegal parallel ALU opcodes trap to P:$003E
-//     (ILLEGAL) without side effects instead of Hatari's 100-cycle self-loop.
+//     (ILLEGAL) without side effects per Motorola DSP56000/DSP56001 User's Manual.
 //   - RTI and ORI mask SR with 16'hAF7F (unimplemented SR bits 14, 12, 7 are 0).
 //   - MOVEC SSH,SSH and MOVEC SSH,SP do not pop SP before writing SSH/SP.
 //   - A 2-word instruction in slot 2 of a fast interrupt vector returns to the

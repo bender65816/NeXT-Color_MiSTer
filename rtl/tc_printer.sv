@@ -2,8 +2,8 @@
 //  tc_printer -- NeXT 400/300 DPI Laser Printer controller ($0200F000..$0200F007)
 //  and virtual Canon SX / NeXT serial printer engine.
 //
-//  Reference: Previous r1851 src/printer.c, src/dma.c (dma_printer_read_memory),
-//  src/ioMemTabTurbo.c:160-164.
+//  Reference: NeXTstation Turbo Color ROM Rev 3.3 v74 ($0200F000 / C_PRINTER
+//  TDMA) and Canon SX / NeXT Laser Printer serial status protocol.
 //
 //  Registers ($0200F000, mask $1F00F):
 //    +$0 LP_CSR0 (byte): [7] DMA_OUT_EN (rw), [6] DMA_OUT_REQ (r),
