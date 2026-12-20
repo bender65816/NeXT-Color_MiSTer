@@ -52,6 +52,8 @@ module tc_scr
 	input      [32:0] timestamp,
 	input       [1:0] ram_cfg,
 	input             pot_on,
+	input             verbose_pot,
+	input      [47:0] rom_mac,
 	input      [95:0] boot_cmd,
 	input             power_key,
 	output            int_power,      // -> interrupt status bit 2
@@ -118,6 +120,8 @@ tc_mccs1850 #(.CLK_HZ(CLK_HZ)) rtc
 	.timestamp(timestamp),
 	.ram_cfg(ram_cfg),
 	.pot_on(pot_on),
+	.verbose_pot(verbose_pot),
+	.rom_mac(rom_mac),
 	.boot_cmd(boot_cmd),
 	.power_key(power_key),
 	.power_int(int_power),

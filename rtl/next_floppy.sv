@@ -127,7 +127,8 @@ reg  [1:0] present_v = 2'b00; // an image is mounted
 reg  [1:0] connected_v = 2'b01;
 reg  [1:0] readonly_v = 2'b00;
 reg  [1:0] spinning_v = 2'b00;
-reg  [7:0] spt_v [0:1];      // sectors per track, from the image size
+reg  [7:0] spt_v [0:1];
+reg  [7:0] max_spt_v [0:1];
 
 wire        ds        = dor[0];          // DOR drive select
 wire  [7:0] cyl       = cyl_v[ds];
@@ -381,6 +382,9 @@ wire [1:0] img_media   = img_is_720 ? MEDIA_720 : img_is_2880 ? MEDIA_2880 :
                          img_is_1440 ? MEDIA_1440 : MEDIA_NONE;
 wire [7:0] img_spt     = img_is_720 ? 8'd9 : img_is_1440 ? 8'd18 :
                          img_is_2880 ? 8'd36 : 8'd0;
+wire [7:0] ccr_spt_w   = (ccr[1:0] == 2'b10) ? 8'd9  :
+                         (ccr[1:0] == 2'b00) ? 8'd18 :
+                         (ccr[1:0] == 2'b11) ? 8'd36 : 8'd0;
 
 // Single-call-site fire flags (dly_load, do_ctrl_rst, do_io_res, etc.) funnel
 // delay loads, controller resets, and 7-byte transfer result-FIFO writes into
@@ -443,6 +447,7 @@ always @(posedge clk) begin : main_seq
 				present_v[i]   <= img_valid;
 				readonly_v[i]  <= img_valid && img_readonly;
 				spt_v[i]       <= img_spt;
+				max_spt_v[i]   <= img_spt;
 				blocksize_v[i] <= img_valid ? 3'd2 : 3'd0;
 				if (img_valid) begin
 					connected_v[i] <= 1'b1;
@@ -565,7 +570,15 @@ always @(posedge clk) begin : main_seq
 		E_WR_ACK: if (!sd_ack) est <= E_NEXT;
 
 		E_NEXT: begin
-			sector_v[io_ds] <= sector_v[io_ds] + 8'd1;
+			if (!format_mode && cmd[7] && !head_v[io_ds] &&
+			    (sector_v[io_ds] == cmd_data[5] || sector_v[io_ds] == spt_v[io_ds]) &&
+			    sec_left > 8'd1) begin
+				head_v[io_ds]   <= 1'b1;
+				sector_v[io_ds] <= 8'd1;
+			end
+			else begin
+				sector_v[io_ds] <= sector_v[io_ds] + 8'd1;
+			end
 			sec_left <= sec_left - 8'd1;
 			est <= E_EXEC;
 		end
@@ -658,6 +671,7 @@ always @(posedge clk) begin : main_seq
 							present_v[eject_d] <= 0;
 							readonly_v[eject_d] <= 0;
 							spt_v[eject_d] <= 0;
+							max_spt_v[eject_d] <= 0;
 							blocksize_v[eject_d] <= 0;
 							spinning_v[eject_d] <= 1'b0;
 						end
@@ -785,9 +799,10 @@ always @(posedge clk) begin : main_seq
 									if (cmd_data[1] >= CYLS) e1 = e1 | ST1_ND;
 									if ((cmd_data[3] == 0) || (cmd_data[3] > spt_v[d])) e1 = e1 | ST1_EN;
 									if ((cmd[4:0] == 5'h05) && readonly_v[d]) e1 = e1 | ST1_NW;
-									sec_left  <= (cmd_data[5] >= cmd_data[3])
-									             ? (cmd_data[5] - cmd_data[3] + 8'd1)
-									             : 8'd1;
+									sec_left  <= ((cmd_data[5] >= cmd_data[3])
+									              ? (cmd_data[5] - cmd_data[3] + 8'd1)
+									              : 8'd1) +
+									             ((cmd[7] && !cmd_data[0][2]) ? cmd_data[5] : 8'd0);
 									is_write  <= (cmd[4:0] == 5'h05);
 									format_mode <= 0;
 									st0 <= ((e1 != 0) || (e2 != 0)) ? IC_ABNORMAL : 0;
@@ -812,13 +827,13 @@ always @(posedge clk) begin : main_seq
 										est <= E_SEEKDLY;
 									end
 								end
-								5'h0D: begin : fmt_cmd // format track
+								5'h0D: begin : fmt_cmd
 									reg d;
 									reg [7:0] e1;
 									d = cmd_data[0][0];
 									e1 = 0;
-									if (cmd_data[1] != {5'd0, blocksize_v[d]}) e1 = e1 | ST1_ND;
-									if (!rate_ok(d) || !present_v[d]) e1 = e1 | ST1_ND;
+									if (cmd_data[1] != 8'd2) e1 = e1 | ST1_ND;
+									if (!present_v[d] || ccr_spt_w == 8'd0 || ccr_spt_w > max_spt_v[d]) e1 = e1 | ST1_ND;
 									if (cyl_v[d] >= CYLS) e1 = e1 | ST1_ND;
 									if (readonly_v[d]) e1 = e1 | ST1_NW;
 									io_ds <= d;
@@ -838,6 +853,8 @@ always @(posedge clk) begin : main_seq
 										do_cancel_poll = 1'b1;
 									end
 									else begin
+										spt_v[d] <= ccr_spt_w;
+										blocksize_v[d] <= 3'd2;
 										sec_left <= cmd_data[2];
 										is_write <= 1;
 										format_mode <= 1;

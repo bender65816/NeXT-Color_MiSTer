@@ -64,6 +64,7 @@ V_SRC = \
 	$(RTL)/tc_bt463.sv \
 	$(RTL)/tc_kms.sv \
 	$(RTL)/next_sound_output.sv \
+	$(RTL)/tc_printer.sv \
 	$(RTL)/tc_enet.sv \
 	$(RTL)/z8530_scc.sv \
 	$(RTL)/tc_scc.sv \
@@ -114,7 +115,7 @@ all: $(EXE) rom.hex rom_fast.hex rom_syms.txt
 
 # ROM image as $readmemh longwords (big-endian: file order = byte order)
 rom.hex: ../releases/boot0.rom
-	xxd -p -c4 $< > $@
+	python3 -c 'd=open("$<","rb").read(); open("$@","w").writelines(d[i:i+4].hex()+"\n" for i in range(0,len(d),4))'
 
 # sim-only fast boot: CRC, VRAM test and the 750 ms video delay patched out
 rom_fast.hex: ../releases/boot0.rom ../scripts/make_fastboot_rom.py

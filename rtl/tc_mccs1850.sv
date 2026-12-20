@@ -200,9 +200,11 @@ module tc_mccs1850 #(
 	// HPS time: hps_io TIMESTAMP, Unix seconds UTC in [31:0], bit 32 toggles on each update
 	input      [32:0] timestamp,
 	// default image inputs (sampled at config_reset):
-	input       [1:0] ram_cfg,            // 0 = 64 MB (banks 0,1 = 32 MB each), 1 = 128 MB (4 x 32 MB), 2 = 16 MB (banks 0,1 = 8 MB each), 3 = 32 MB (bank 0 = 32 MB)
-	input             pot_on,             // 1 = power-on self test on (POT byte = $11 like the ROM's default), 0 = POT byte $00
-	input      [95:0] boot_cmd,           // up to 12 ASCII chars, first char in [95:88], NUL padded (e.g. "sd" or all zero = empty)
+	input       [1:0] ram_cfg,
+	input             pot_on,
+	input             verbose_pot,
+	input      [47:0] rom_mac,
+	input      [95:0] boot_cmd,
 	// power button (from the keyboard layer): a pulse requests power-down/on events like the real button
 	input             power_key,
 	output            power_int,          // level: the chip's interrupt output -> interrupt status bit 2 (INT_POWER). Must be 0 normally.
@@ -261,6 +263,7 @@ reg        ld_all00, ld_allff;   // the bytes loaded so far are all $00 / all $F
 // OSD patch of a valid persisted image (see "Reset behaviour" above)
 reg  [1:0] osd_ram_q;            // the OSD values the image last reflected
 reg        osd_pot_q;
+reg        osd_vpot_q;
 reg [95:0] osd_boot_q;
 reg        cr_q;                 // config_reset, delayed: its falling edge
 reg  [2:0] pat_sel;              // fields to patch: [0] SIMM, [1] POT, [2] boot command
@@ -271,55 +274,66 @@ reg        pat_done;             // 1-cycle pulse: patch written
 
 reg        bld_run;              // FPGA configuration builds the image ...
 reg        bld_all;              // ... and clears bank 2 as well
+reg        bld_init_nvr;         // 1 = rebuilding a newly mounted blank .nvr
+reg        nv_init_dirty;        // 1-cycle pulse when blank .nvr init completes
 reg  [5:0] bld_k;
 reg [15:0] chk_sum;
 
 initial begin
-	nv_valid    = 1'b0;
-	nv_in_load  = 1'b0;
-	nv_magic_ok = 1'b0;
-	nv_ck_hi    = 8'd0;
-	nv_ck_lo    = 8'd0;
-	ld_all00    = 1'b0;
-	ld_allff    = 1'b0;
-	osd_ram_q   = 2'd0;
-	osd_pot_q   = 1'b0;
-	osd_boot_q  = 96'd0;
-	cr_q        = 1'b0;
-	pat_sel     = 3'd0;
-	pat_run     = 1'b0;
-	pat_v       = 1'b0;
-	pat_k       = 5'd0;
-	pat_kd      = 5'd0;
-	pat_done    = 1'b0;
-	bld_run     = 1'b1;
-	bld_all     = 1'b1;
-	bld_k       = 6'd0;
-	chk_sum     = 16'd0;
+	nv_valid      = 1'b0;
+	nv_in_load    = 1'b0;
+	nv_magic_ok   = 1'b0;
+	nv_ck_hi      = 8'd0;
+	nv_ck_lo      = 8'd0;
+	ld_all00      = 1'b0;
+	ld_allff      = 1'b0;
+	osd_ram_q     = 2'd0;
+	osd_pot_q     = 1'b0;
+	osd_vpot_q    = 1'b0;
+	osd_boot_q    = 96'd0;
+	cr_q          = 1'b0;
+	pat_sel       = 3'd0;
+	pat_run       = 1'b0;
+	pat_v         = 1'b0;
+	pat_k         = 5'd0;
+	pat_kd        = 5'd0;
+	pat_done      = 1'b0;
+	bld_run       = 1'b1;
+	bld_all       = 1'b1;
+	bld_init_nvr  = 1'b0;
+	nv_init_dirty = 1'b0;
+	bld_k         = 6'd0;
+	chk_sum       = 16'd0;
 end
 
 function automatic [15:0] simm_word(input [1:0] cfg);
 	case (cfg)
-		2'd0:    simm_word = 16'h0009;   // 32 MB + 32 MB
-		2'd1:    simm_word = 16'h0249;   // 4 x 32 MB
-		2'd2:    simm_word = 16'h0012;   // 8 MB + 8 MB
-		default: simm_word = 16'h0001;   // 32 MB in bank 0
+		2'd0:    simm_word = 16'h0009;
+		2'd1:    simm_word = 16'h0249;
+		2'd2:    simm_word = 16'h0012;
+		default: simm_word = 16'h0001;
 	endcase
 endfunction
 
-function automatic [7:0] img_byte(input [4:0] k, input [1:0] cfg, input pot, input [95:0] bc);
-	reg  [3:0] ci;                      // boot_cmd character index, 0 = byte 29
+function automatic [7:0] img_byte(input [4:0] k, input [1:0] cfg, input pot, input vpot, input [47:0] mac, input [95:0] bc);
+	reg  [3:0] ci;
 	reg [15:0] sw;
 	begin
-		ci = 4'd13 - k[3:0];                // = 29 - k for k = 18..29
+		ci = 4'd13 - k[3:0];
 		sw = simm_word(cfg);
 		case (k)
 			5'd0:  img_byte = 8'h94;
 			5'd1:  img_byte = 8'h0F;
 			5'd2:  img_byte = 8'h40;
+			5'd4:  img_byte = mac[47:40];
+			5'd5:  img_byte = mac[39:32];
+			5'd6:  img_byte = mac[31:24];
+			5'd7:  img_byte = mac[23:16];
+			5'd8:  img_byte = mac[15:8];
+			5'd9:  img_byte = mac[7:0];
 			5'd10: img_byte = sw[15:8];
 			5'd11: img_byte = sw[7:0];
-			5'd14: img_byte = pot ? 8'h11 : 8'h00;
+			5'd14: img_byte = (pot ? 8'h11 : 8'h00) | (vpot ? 8'h08 : 8'h00);
 			5'd17: img_byte = 8'hA0;
 			5'd18, 5'd19, 5'd20, 5'd21, 5'd22, 5'd23,
 			5'd24, 5'd25, 5'd26, 5'd27, 5'd28, 5'd29:
@@ -329,7 +343,7 @@ function automatic [7:0] img_byte(input [4:0] k, input [1:0] cfg, input pot, inp
 	end
 endfunction
 
-wire  [7:0] bld_img   = img_byte(bld_k[4:0], ram_cfg, pot_on, boot_cmd);
+wire  [7:0] bld_img   = img_byte(bld_k[4:0], ram_cfg, pot_on, verbose_pot, rom_mac, boot_cmd);
 wire  [7:0] bld_d     = bld_k[5]              ? 8'h00 :
                         (bld_k[4:0] == 5'd30) ? ~chk_sum[15:8] :
                         (bld_k[4:0] == 5'd31) ? ~chk_sum[7:0] : bld_img;
@@ -338,10 +352,10 @@ wire        pat_hit   = (pat_sel[0] && (pat_kd == 5'd10 || pat_kd == 5'd11)) ||
                         (pat_sel[2] &&  pat_kd >= 5'd18 && pat_kd <= 5'd29);
 wire  [7:0] pat_d     = (pat_kd == 5'd30) ? ~chk_sum[15:8] :
                         (pat_kd == 5'd31) ? ~chk_sum[7:0]  :
-                        pat_hit ? img_byte(pat_kd, ram_cfg, pot_on, boot_cmd) : ram_q;
+                        pat_hit ? img_byte(pat_kd, ram_cfg, pot_on, verbose_pot, rom_mac, boot_cmd) : ram_q;
 wire  [7:0] chk_byte  = nv_wr ? nv_wdata : pat_v ? pat_d : bld_img;
 wire        chk_odd   = nv_wr ? nv_addr[0] : pat_v ? pat_kd[0] : bld_k[0];
-wire  [2:0] osd_chg   = {boot_cmd != osd_boot_q, pot_on != osd_pot_q, ram_cfg != osd_ram_q};
+wire  [2:0] osd_chg   = {boot_cmd != osd_boot_q, (pot_on != osd_pot_q) || (verbose_pot != osd_vpot_q), ram_cfg != osd_ram_q};
 wire [15:0] chk_add   = chk_odd ? {8'h00, chk_byte} : {chk_byte, 8'h00};
 wire [16:0] chk_s     = {1'b0, chk_sum} + {1'b0, chk_add};
 wire [15:0] chk_f     = chk_s[15:0] + {15'd0, chk_s[16]};   // end-around carry
@@ -349,23 +363,26 @@ wire        nv_chk_ok = nv_magic_ok && (~chk_sum != 16'h0000) &&
                         ({nv_ck_hi, nv_ck_lo} == ~chk_sum);
 
 always @(posedge clk) begin
-	cr_q     <= config_reset;
-	pat_done <= 1'b0;
+	cr_q          <= config_reset;
+	pat_done      <= 1'b0;
+	nv_init_dirty <= 1'b0;
 	if (!nv_present) begin
-		nv_valid   <= 1'b0;
-		nv_in_load <= 1'b0;
+		nv_valid     <= 1'b0;
+		nv_in_load   <= 1'b0;
+		bld_init_nvr <= 1'b0;
 	end
 	if (nv_present && nv_load_start) begin
-		nv_in_load  <= 1'b1;
-		nv_magic_ok <= 1'b0;
-		ld_all00    <= 1'b1;
-		ld_allff    <= 1'b1;
-		pat_run     <= 1'b0;
-		pat_v       <= 1'b0;
-		nv_ck_hi    <= 8'd0;
-		nv_ck_lo    <= 8'd0;
-		chk_sum     <= 16'd0;
-		bld_run     <= 1'b0;
+		nv_in_load   <= 1'b1;
+		nv_magic_ok  <= 1'b0;
+		ld_all00     <= 1'b1;
+		ld_allff     <= 1'b1;
+		pat_run      <= 1'b0;
+		pat_v        <= 1'b0;
+		nv_ck_hi     <= 8'd0;
+		nv_ck_lo     <= 8'd0;
+		chk_sum      <= 16'd0;
+		bld_run      <= 1'b0;
+		bld_init_nvr <= 1'b0;
 	end
 	else if (nv_present && nv_load_done) begin
 		nv_in_load <= 1'b0;
@@ -375,16 +392,18 @@ always @(posedge clk) begin
 		nv_valid   <= nv_chk_ok || ld_all00 || ld_allff;
 		osd_ram_q  <= ram_cfg;
 		osd_pot_q  <= pot_on;
+		osd_vpot_q <= verbose_pot;
 		osd_boot_q <= boot_cmd;
 		if (nv_chk_ok) begin
-			bld_run <= 1'b0;
-			bld_all <= 1'b0;
+			bld_run      <= 1'b0;
+			bld_all      <= 1'b0;
+			bld_init_nvr <= 1'b0;
 		end else begin
-			// blank or corrupt NVRAM file: initialize with clean default image
-			bld_run <= 1'b1;
-			bld_all <= 1'b1;
-			bld_k   <= 6'd0;
-			chk_sum <= 16'd0;
+			bld_run      <= 1'b1;
+			bld_all      <= 1'b1;
+			bld_init_nvr <= (ld_all00 || ld_allff);
+			bld_k        <= 6'd0;
+			chk_sum      <= 16'd0;
 		end
 	end
 	else if (nv_present && nv_wr) begin
@@ -396,8 +415,7 @@ always @(posedge clk) begin
 		if (nv_addr == 6'd31) nv_ck_lo    <= nv_wdata;
 	end
 	else if (config_reset) begin
-		// rebuild default image unless a valid persisted NVRAM image is mounted
-		if (!(nv_present && (nv_valid || nv_in_load))) begin
+		if (!(nv_present && (nv_valid || nv_in_load || bld_init_nvr))) begin
 			bld_run <= 1'b1;
 			bld_k   <= 6'd0;
 			chk_sum <= 16'd0;
@@ -416,6 +434,7 @@ always @(posedge clk) begin
 		end
 		osd_ram_q  <= ram_cfg;
 		osd_pot_q  <= pot_on;
+		osd_vpot_q <= verbose_pot;
 		osd_boot_q <= boot_cmd;
 	end
 	else if (pat_run || pat_v) begin
@@ -432,8 +451,11 @@ always @(posedge clk) begin
 	else if (bld_run) begin
 		if (bld_k < 6'd30) chk_sum <= chk_f;
 		if (bld_k == (bld_all ? 6'd63 : 6'd31)) begin
-			bld_run <= 1'b0;
-			bld_all <= 1'b0;
+			bld_run      <= 1'b0;
+			bld_all      <= 1'b0;
+			bld_init_nvr <= 1'b0;
+			if (bld_init_nvr && nv_present)
+				nv_init_dirty <= 1'b1;
 		end
 		bld_k <= bld_k + 6'd1;
 	end
@@ -474,7 +496,7 @@ assign ram_ra = pat_run ? {1'b0, pat_k} : {addr[6], addr[4:0]};
 assign ram_we = nv_wr ? 1'b1     : bld_run ? 1'b1  : pat_v ? 1'b1            : (commit && !a_clk);
 assign ram_wa = nv_wr ? nv_addr  : bld_run ? bld_k : pat_v ? {1'b0, pat_kd}  : {addr[6], addr[4:0]};
 assign ram_wd = nv_wr ? nv_wdata : bld_run ? bld_d : pat_v ? pat_d           : wr_byte;
-assign nv_dirty = (commit && !a_clk) || pat_done;
+assign nv_dirty = (commit && !a_clk) || pat_done || nv_init_dirty;
 assign nv_owned = nv_valid;
 
 //----------------------------------------------------------------------------

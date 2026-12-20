@@ -153,6 +153,12 @@ int FileReadAdv(fileTYPE *f, void *buf, int length, int)
 	return (int)fread(buf, 1, (size_t)length, f->fp);
 }
 
+int FileWriteAdv(fileTYPE *f, const void *buf, int length, int)
+{
+	if (!f->fp) return 0;
+	return (int)fwrite(buf, 1, (size_t)length, f->fp);
+}
+
 void FileClose(fileTYPE *f)
 {
 	if (f->fp) fclose(f->fp);
@@ -160,8 +166,10 @@ void FileClose(fileTYPE *f)
 	f->size = 0;
 }
 
-char is_next() { return 1; }
-int  user_io_get_width() { return 0; }
+sd_service_t sd_service = nullptr;
+void (*core_poll)() = nullptr;
+int   user_io_get_width() { return 0; }
+char *user_io_get_core_name(int) { static char n[] = "NeXT-Color"; return n; }
 
 void     EnableIO() {}
 void     DisableIO() {}
@@ -170,6 +178,12 @@ void     spi_block_read(uint8_t *, int, int) {}
 void     spi_block_write(const uint8_t *, int, int) {}
 
 void diskled_on() {}
+unsigned long GetTimer(unsigned long offset) { return offset; }
+
+int  next_disk_service(int, fileTYPE *, int, uint64_t, int, int) { return 0; }
+void next_disk_poll(void) {}
+void next_disk_flush(int) {}
+void next_enet_poll(void) {}
 
 chd_error mister_chd_read_sector(chd_file *, int, uint32_t, uint32_t, int, uint8_t *, uint8_t *, int *) { return 1; }
 chd_error mister_load_chd(const char *, toc_t *) { return 1; }

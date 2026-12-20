@@ -73,10 +73,14 @@ module tc_vram
 	input      [31:0] hreg,
 	input      [31:0] vreg,
 	input             video_enable,
-	input       [2:0] pal_we,         // clk_sys: Bt463 display-palette write (R, G, B one-hot)
-	input       [3:0] pal_n,
+	input       [2:0] pal_we,
+	input       [9:0] pal_n,
 	input       [7:0] pal_d,
-	output reg        vbl_pulse,      // clk_sys: one pulse per frame (vertical blank start)
+	input             wtt_we,
+	input       [3:0] wtt_n,
+	input      [23:0] wtt_d,
+	input      [20:0] bt_cfg,
+	output reg        vbl_pulse,
 
 	// video out (clk_vid)
 	output reg  [7:0] vga_r,
@@ -281,11 +285,14 @@ end
 //============================================================================
 // clk_vid: timing, line bookkeeping for the fetch engine
 //============================================================================
-reg [31:0] hreg_v, vreg_v;          // re-sampled in tc_vtiming
+reg [31:0] hreg_v, vreg_v;
 reg        ven_meta, ven_v;
+reg [20:0] bt_cfg_meta, bt_cfg_v;
 always @(posedge clk_vid) begin
-	ven_meta <= video_enable;
-	ven_v    <= ven_meta;
+	ven_meta    <= video_enable;
+	ven_v       <= ven_meta;
+	bt_cfg_meta <= bt_cfg;
+	bt_cfg_v    <= bt_cfg_meta;
 end
 
 wire        t_hs, t_vs, t_hbl, t_vbl, t_frame, t_vbl_start, t_line_pre;
@@ -592,56 +599,299 @@ tc_dpram_dc #(.AW(10), .DW(64)) linebuf (
 // writes and read here by the pixel's R, G and B nibbles: no copy of the
 // table in flip-flops and no multi-bit clock crossing.
 //============================================================================
-wire [7:0] pal_r, pal_g, pal_b;
-wire [3:0] pr, pg, pb;             // the pixel's channel nibbles (c2)
+wire  [7:0] pal_r, pal_g, pal_b;
+reg   [9:0] pr, pg, pb;
+wire [23:0] wtt_q;
 
-tc_dpram_dc #(.AW(4), .DW(8)) pal_ram_r (
-	.wclk(clk_sys), .we(pal_we[0]), .waddr(pal_n), .wdata(pal_d),
-	.rclk(clk_vid), .raddr(pr), .q(pal_r));
-tc_dpram_dc #(.AW(4), .DW(8)) pal_ram_g (
-	.wclk(clk_sys), .we(pal_we[1]), .waddr(pal_n), .wdata(pal_d),
-	.rclk(clk_vid), .raddr(pg), .q(pal_g));
-tc_dpram_dc #(.AW(4), .DW(8)) pal_ram_b (
-	.wclk(clk_sys), .we(pal_we[2]), .waddr(pal_n), .wdata(pal_d),
-	.rclk(clk_vid), .raddr(pb), .q(pal_b));
+reg   [1:0] px1, px2;
+reg   [2:0] x1, x2, x_p3;
+reg  [15:0] pix_p3;
+reg   [4:0] hs_p, vs_p, de_p;
+reg         de_p2_d, line_seed;
+reg  [23:0] wtt_p4;
+reg   [3:0] wt_p4, ovl_raw4_p4;
+reg  [11:0] rgb_m_p4;
+reg  [23:0] shifted_p4;
+reg         load_up_p4;
+reg         byp_en_p5;
+reg  [23:0] byp_rgb_p5;
+reg         zero_r_p5, zero_g_p5, zero_b_p5;
 
-reg  [1:0] px1, px2;
-reg  [2:0] hs_p, vs_p, de_p;
-always @(posedge clk_vid) begin
-	// c0 -> c1
-	lb_raddr <= {t_y[0], t_x[10:2]};
-	px1      <= t_x[1:0];
-	hs_p[0]  <= t_hs;
-	vs_p[0]  <= t_vs;
-	de_p[0]  <= !(t_hbl | t_vbl);
-	// c1 -> c2
-	px2      <= px1;
-	hs_p[1]  <= hs_p[0];
-	vs_p[1]  <= vs_p[0];
-	de_p[1]  <= de_p[0];
-	// c2 -> c3 (the palette RAMs register the nibbles)
-	hs_p[2]  <= hs_p[1];
-	vs_p[2]  <= vs_p[1];
-	de_p[2]  <= de_p[1];
-end
-
-// the pixel: bytes 2p (high) and 2p+1 of the little-endian DDR word
 wire [15:0] pix = (px2 == 2'd0) ? {lb_q[7:0],   lb_q[15:8]}  :
                   (px2 == 2'd1) ? {lb_q[23:16], lb_q[31:24]} :
                   (px2 == 2'd2) ? {lb_q[39:32], lb_q[47:40]} :
                                   {lb_q[55:48], lb_q[63:56]};
-assign pr = pix[15:12];
-assign pg = pix[11:8];
-assign pb = pix[7:4];
+
+tc_dpram_dc #(.AW(4), .DW(24)) wtt_ram (
+	.wclk(clk_sys), .we(wtt_we), .waddr(wtt_n), .wdata(wtt_d),
+	.rclk(clk_vid), .raddr(pix[3:0]), .q(wtt_q));
+
+tc_dpram_dc #(.AW(10), .DW(8)) pal_ram_r (
+	.wclk(clk_sys), .we(pal_we[0]), .waddr(pal_n), .wdata(pal_d),
+	.rclk(clk_vid), .raddr(pr), .q(pal_r));
+tc_dpram_dc #(.AW(10), .DW(8)) pal_ram_g (
+	.wclk(clk_sys), .we(pal_we[1]), .waddr(pal_n), .wdata(pal_d),
+	.rclk(clk_vid), .raddr(pg), .q(pal_g));
+tc_dpram_dc #(.AW(10), .DW(8)) pal_ram_b (
+	.wclk(clk_sys), .we(pal_we[2]), .waddr(pal_n), .wdata(pal_d),
+	.rclk(clk_vid), .raddr(pb), .q(pal_b));
+
+function automatic [3:0] compact4(input [3:0] in4, input [3:0] m4);
+	reg [2:0] cnt;
+	reg [3:0] res;
+	integer k;
+	begin
+		cnt = 3'd0;
+		res = 4'd0;
+		for (k = 0; k < 4; k = k + 1) begin
+			if (m4[k]) begin
+				res[cnt[1:0]] = in4[k];
+				cnt = cnt + 3'd1;
+			end
+		end
+		compact4 = res;
+	end
+endfunction
+
+function automatic [9:0] pmask10(input [3:0] n);
+	case (n)
+		4'd0:    pmask10 = 10'h000;
+		4'd1:    pmask10 = 10'h001;
+		4'd2:    pmask10 = 10'h003;
+		4'd3:    pmask10 = 10'h007;
+		4'd4:    pmask10 = 10'h00F;
+		4'd5:    pmask10 = 10'h01F;
+		4'd6:    pmask10 = 10'h03F;
+		4'd7:    pmask10 = 10'h07F;
+		4'd8:    pmask10 = 10'h0FF;
+		default: pmask10 = 10'h1FF;
+	endcase
+endfunction
+
+wire  [1:0] cr0_mux = bt_cfg_v[20:19];
+wire  [6:0] cr1_v   = bt_cfg_v[18:12];
+wire  [3:0] eff_b   = bt_cfg_v[11:8];
+wire  [3:0] eff_g   = bt_cfg_v[7:4];
+wire  [3:0] eff_r   = bt_cfg_v[3:0];
+
+reg         c4_byp_en;
+reg  [23:0] c4_byp_rgb;
+reg         c4_zr, c4_zg, c4_zb;
+wire        first_vis_p3 = de_p[2] && !de_p2_d;
+wire        cur_seed     = first_vis_p3 ? (wtt_q[4:0] == 5'd4) : line_seed;
+wire        load_up_c3   = cur_seed ^ ((cr0_mux == 2'd1) ? x_p3[2] :
+                                       (cr0_mux == 2'd2) ? x_p3[0] : x_p3[1]);
+
+// Stage c3: shift masked pixel & precompute overlay source bits right after wtt_ram read
+wire  [3:0] b_m_c3       = pix_p3[7:4]   & eff_b;
+wire  [3:0] g_m_c3       = pix_p3[11:8]  & eff_g;
+wire  [3:0] r_m_c3       = pix_p3[15:12] & eff_r;
+wire [27:0] masked_c3    = {4'h0, b_m_c3, 4'h0, g_m_c3, 4'h0, r_m_c3, 4'h0};
+wire [27:0] shifted_c3   = (wtt_q[4:0] < 5'd28) ? (masked_c3 >> wtt_q[4:0]) : 28'd0;
+wire  [5:0] ovl_sh_c3    = {1'b0, wtt_q[4:0]} + {2'b00, wtt_q[8:5]};
+wire [27:0] ovl_shv_c3   = (ovl_sh_c3 < 6'd28) ? (masked_c3 >> ovl_sh_c3[4:0]) : 28'd0;
+wire  [3:0] ovl_raw4_c3  = !wtt_q[12]           ? (cr1_v[5] ? g_m_c3 : 4'h0) :
+                           (wtt_q[11:9] == 3'd1) ? ovl_shv_c3[3:0] :
+                           cr1_v[5]              ? {r_m_c3[1], 1'b0, 1'b0, r_m_c3[0]} :
+                                                   {shifted_c3[17], shifted_c3[0], shifted_c3[8], shifted_c3[16]};
+
+// Stage c4: decode Window Type, overlay, cursor, and palette RAM addresses
+always @(*) begin : bt_pipe_c4
+	reg  [3:0] wt;
+	reg  [4:0] shift;
+	reg  [3:0] planes;
+	reg  [2:0] mode;
+	reg  [3:0] ovl_mask;
+	reg  [9:0] start, pstart, pmsk;
+	reg        bypass;
+	reg        cr1_und, cr1_8pl, cr1_cont, cr1_ovc;
+	reg  [1:0] cr1_cfg;
+	reg [23:0] masked, shifted;
+	reg  [3:0] ovl_comp4;
+	reg  [7:0] ovl_val;
+	reg        pix_zero, ovl_take, cur0_take, cur1_take, valid_wtt;
+	reg  [9:0] ovl_addr, idx_ps;
+
+	wt       = wt_p4;
+	shift    = wtt_p4[4:0];
+	planes   = wtt_p4[8:5];
+	mode     = wtt_p4[11:9];
+	ovl_mask = wtt_p4[16:13];
+	start    = {wtt_p4[22:17], 4'h0};
+	bypass   = wtt_p4[23];
+	pmsk     = pmask10(planes);
+
+	cr1_cfg  = cr1_v[1:0];
+	cr1_und  = cr1_v[2];
+	cr1_8pl  = cr1_v[4];
+	cr1_cont = cr1_v[5];
+	cr1_ovc  = cr1_v[6];
+
+	masked   = {rgb_m_p4[11:8], 4'h0, rgb_m_p4[7:4], 4'h0, rgb_m_p4[3:0], 4'h0};
+	shifted  = shifted_p4;
+	pstart   = cr1_8pl ? 10'h100 : start;
+
+	pr        = 10'd0;
+	pg        = 10'd0;
+	pb        = 10'd0;
+	c4_byp_en = 1'b0;
+	c4_byp_rgb= 24'd0;
+	c4_zr     = 1'b0;
+	c4_zg     = 1'b0;
+	c4_zb     = 1'b0;
+
+	valid_wtt = (start <= 10'h200) && (!cr1_8pl || (start == 10'h100 && (mode == 3'd0 || mode == 3'd1))) &&
+	            (shift <= 5'd27);
+
+	if ((wt >= 4'hE) && ((cr1_v & 7'h1B) == 7'h0A)) begin
+		pr = wt[0] ? 10'h211 : 10'h210;
+		pg = pr;
+		pb = pr;
+	end
+	else if (!valid_wtt) begin
+		c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1;
+	end
+	else begin
+		ovl_comp4 = compact4(ovl_raw4_p4, ovl_mask);
+		ovl_val   = cr1_8pl ? {wt, ovl_comp4} : {4'h0, ovl_comp4};
+
+		case (mode)
+		3'd0: pix_zero = bypass   ? (shifted[23:0] == 24'd0) :
+		                 cr1_cont ? (((({6'd0, masked[3:0]} | {6'd0, masked[11:8]} | {6'd0, masked[7:4]}) & pmsk)) == 10'd0) :
+		                            ((((({2'd0, shifted[7:0]} | {2'd0, shifted[15:8]} | {2'd0, shifted[23:16]}) & pmsk))) == 10'd0);
+		3'd1: pix_zero = ((shifted[9:0] & (bypass ? 10'h0FF : pmsk)) == 10'd0);
+		3'd4: pix_zero = load_up_p4 ? ({masked[23:20], masked[15:12], masked[7:4]} == 12'd0)
+		                            : ({masked[19:16], masked[11:8],  masked[3:0]} == 12'd0);
+		3'd5: pix_zero = load_up_p4 ? ({masked[15:12], masked[7:4]} == 8'd0)
+		                            : ({masked[11:8],  masked[3:0]} == 8'd0);
+		default: pix_zero = 1'b0;
+		endcase
+
+		cur0_take = (mode != 3'd2) && ((cr1_cfg == 2'd1 && ovl_val[0]) || (cr1_cfg == 2'd2 && ovl_val[1:0] == 2'b01));
+		cur1_take = (mode != 3'd2) && (cr1_cfg == 2'd2 && ovl_val[1]);
+		ovl_take  = (mode != 3'd2) && (cr1_cfg != 2'd3) && (ovl_val != 8'd0) &&
+		            (!cr1_und || (ovl_val[3:0] != 4'd0 && ovl_val[3]) || pix_zero);
+
+		ovl_addr  = cr1_8pl ? {2'b00, ovl_val} :
+		            (cr1_ovc || pstart < 10'h010) ? (10'h200 + {6'd0, ovl_val[3:0]}) :
+		                                            (pstart - 10'h010 + {6'd0, ovl_val[3:0]});
+
+		if (mode != 3'd2 && cr1_cfg == 2'd3) begin
+			c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1;
+		end
+		else if (cur0_take || cur1_take) begin
+			pr = cur1_take ? 10'h211 : 10'h210;
+			pg = pr;
+			pb = pr;
+		end
+		else if (ovl_take) begin
+			pr = ovl_addr; pg = ovl_addr; pb = ovl_addr;
+			if (ovl_addr >= 10'h210) begin c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1; end
+		end
+		else case (mode)
+		3'd0: begin
+			if (bypass) begin
+				c4_byp_en  = 1'b1;
+				c4_byp_rgb = {shifted[7:0], shifted[15:8], shifted[23:16]};
+			end
+			else if (cr1_cont) begin
+				pr = pstart + ({6'd0, masked[3:0]}  & pmsk);
+				pg = pstart + ({6'd0, masked[11:8]} & pmsk);
+				pb = pstart + ({6'd0, masked[7:4]}  & pmsk);
+				c4_zr = (pr >= 10'h210); c4_zg = (pg >= 10'h210); c4_zb = (pb >= 10'h210);
+			end
+			else begin
+				pr = pstart + ({2'd0, shifted[7:0]}   & pmsk);
+				pg = pstart + ({2'd0, shifted[15:8]}  & pmsk);
+				pb = pstart + ({2'd0, shifted[23:16]} & pmsk);
+				c4_zr = (pr >= 10'h210); c4_zg = (pg >= 10'h210); c4_zb = (pb >= 10'h210);
+			end
+		end
+		3'd1: begin
+			if (bypass) begin
+				c4_byp_en  = 1'b1;
+				c4_byp_rgb = {3{shifted[7:0]}};
+			end
+			else begin
+				idx_ps = pstart + (shifted[9:0] & pmsk);
+				pr = idx_ps; pg = idx_ps; pb = idx_ps;
+				if (idx_ps >= 10'h210) begin c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1; end
+			end
+		end
+		3'd2: begin
+			idx_ps = pstart + ((shifted[9:0] & pmsk) | (10'(ovl_comp4) << planes));
+			pr = idx_ps; pg = idx_ps; pb = idx_ps;
+			if (bypass || idx_ps >= 10'h210) begin c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1; end
+		end
+		3'd4: begin
+			pr = pstart + {6'd0, load_up_p4 ? masked[7:4]   : masked[3:0]};
+			pg = pstart + {6'd0, load_up_p4 ? masked[15:12] : masked[11:8]};
+			pb = pstart + {6'd0, load_up_p4 ? masked[23:20] : masked[19:16]};
+			if (bypass || cr0_mux == 2'd0) begin c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1; end
+			else begin c4_zr = (pr >= 10'h210); c4_zg = (pg >= 10'h210); c4_zb = (pb >= 10'h210); end
+		end
+		3'd5: begin
+			idx_ps = pstart + {2'd0, load_up_p4 ? masked[15:12] : masked[11:8], load_up_p4 ? masked[7:4] : masked[3:0]};
+			pr = idx_ps; pg = idx_ps; pb = idx_ps;
+			if (bypass || cr0_mux == 2'd0 || idx_ps >= 10'h210) begin c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1; end
+		end
+		default: begin
+			c4_zr = 1'b1; c4_zg = 1'b1; c4_zb = 1'b1;
+		end
+		endcase
+	end
+end
 
 always @(posedge clk_vid) begin
-	vga_hs <= hs_p[2];
-	vga_vs <= vs_p[2];
-	vga_de <= de_p[2];
-	if (de_p[2] && ven_v) begin
-		vga_r <= pal_r;
-		vga_g <= pal_g;
-		vga_b <= pal_b;
+	lb_raddr   <= {t_y[0], t_x[10:2]};
+	px1        <= t_x[1:0];
+	x1         <= t_x[2:0];
+	hs_p[0]    <= t_hs;
+	vs_p[0]    <= t_vs;
+	de_p[0]    <= !(t_hbl | t_vbl);
+
+	px2        <= px1;
+	x2         <= x1;
+	hs_p[1]    <= hs_p[0];
+	vs_p[1]    <= vs_p[0];
+	de_p[1]    <= de_p[0];
+
+	pix_p3     <= pix;
+	x_p3       <= x2;
+	hs_p[2]    <= hs_p[1];
+	vs_p[2]    <= vs_p[1];
+	de_p[2]    <= de_p[1];
+	de_p2_d    <= de_p[2];
+	if (first_vis_p3) line_seed <= (wtt_q[4:0] == 5'd4);
+
+	hs_p[3]     <= hs_p[2];
+	vs_p[3]     <= vs_p[2];
+	de_p[3]     <= de_p[2];
+	wtt_p4      <= wtt_q;
+	wt_p4       <= pix_p3[3:0];
+	rgb_m_p4    <= {b_m_c3, g_m_c3, r_m_c3};
+	shifted_p4  <= shifted_c3[23:0];
+	ovl_raw4_p4 <= ovl_raw4_c3;
+	load_up_p4  <= load_up_c3;
+
+	hs_p[4]    <= hs_p[3];
+	vs_p[4]    <= vs_p[3];
+	de_p[4]    <= de_p[3];
+	byp_en_p5  <= c4_byp_en;
+	byp_rgb_p5 <= c4_byp_rgb;
+	zero_r_p5  <= c4_zr;
+	zero_g_p5  <= c4_zg;
+	zero_b_p5  <= c4_zb;
+end
+
+always @(posedge clk_vid) begin
+	vga_hs <= hs_p[4];
+	vga_vs <= vs_p[4];
+	vga_de <= de_p[4];
+	if (de_p[4] && ven_v) begin
+		vga_r <= byp_en_p5 ? byp_rgb_p5[23:16] : zero_r_p5 ? 8'd0 : pal_r;
+		vga_g <= byp_en_p5 ? byp_rgb_p5[15:8]  : zero_g_p5 ? 8'd0 : pal_g;
+		vga_b <= byp_en_p5 ? byp_rgb_p5[7:0]   : zero_b_p5 ? 8'd0 : pal_b;
 	end
 	else {vga_r, vga_g, vga_b} <= 24'd0;
 end

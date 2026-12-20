@@ -117,17 +117,23 @@ wire [127:0] debug_status2;
 // the Bt463 display palette: the machine sends its writes to the scan-out's
 // palette RAMs (tc_vram); this sim-only copy feeds the PNG dumper's lut_*
 wire  [2:0] pal_we;
-wire  [3:0] pal_n;
+wire  [9:0] pal_n;
 wire  [7:0] pal_d;
+wire        wtt_we;
+wire  [3:0] wtt_n;
+wire [23:0] wtt_d;
+wire [20:0] bt_cfg;
 reg   [7:0] sh_r [0:15], sh_g [0:15], sh_b [0:15];
 integer shi;
 initial for (shi = 0; shi < 16; shi = shi + 1) begin
 	sh_r[shi] = 8'd0; sh_g[shi] = 8'd0; sh_b[shi] = 8'd0;
 end
 always @(posedge clk_sys) begin
-	if (pal_we[0]) sh_r[pal_n] <= pal_d;
-	if (pal_we[1]) sh_g[pal_n] <= pal_d;
-	if (pal_we[2]) sh_b[pal_n] <= pal_d;
+	if (pal_n[9:8] == 2'd0 && pal_n[3:0] == 4'd0) begin
+		if (pal_we[0]) sh_r[pal_n[7:4]] <= pal_d;
+		if (pal_we[1]) sh_g[pal_n[7:4]] <= pal_d;
+		if (pal_we[2]) sh_b[pal_n[7:4]] <= pal_d;
+	end
 end
 genvar shg;
 generate for (shg = 0; shg < 16; shg = shg + 1) begin : g_sh
@@ -163,6 +169,8 @@ tc_machine machine
 	.config_reset(config_reset),
 	.ram_cfg(ram_cfg),
 	.dsp_ram96(1'b0),
+	.printer_en(1'b1),
+	.printer_a4(1'b0),
 
 	.mem_req(mem_req),
 	.mem_write(mem_write),
@@ -194,6 +202,10 @@ tc_machine machine
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 
 	.ps2_key(ps2_key),
@@ -202,6 +214,8 @@ tc_machine machine
 	.osd_nmi(1'b0),
 	.timestamp(timestamp),
 	.pot_on(pot_on),
+	.verbose_pot(1'b0),
+	.rom_mac(48'h00000F_123456),
 	.boot_cmd(boot_cmd),
 	.nv_present(1'b0),
 	.nv_load_start(1'b0),
@@ -244,12 +258,21 @@ tc_machine machine
 
 	.scc_txd_a(),
 	.scc_rxd_a(1'b1),
+	.scc_cts_a_n(1'b0),
+	.scc_dcd_a_n(1'b0),
+	.scc_rts_a_n(),
+	.scc_dtr_a_n(),
 	.scc_txd_b(),
 	.scc_rxd_b(1'b1),
+	.scc_cts_b_n(1'b0),
+	.scc_dcd_b_n(1'b0),
+	.scc_rts_b_n(),
+	.scc_dtr_b_n(),
 
 	.led(led),
 	.reset_req(reset_req),
 	.audio_in(16'sd0),
+	.audio_in_wb(16'sd0),
 	.audio_l(audio_l), .audio_r(audio_r),
 
 	.dbg_berr(dbg_berr),
@@ -314,6 +337,7 @@ tc_memsys memsys
 (
 	.clk_sys(clk_sys),
 	.clk_ram(clk_ram),
+	.clk_ram_ph(~clk_ram),
 	.clk_vid(clk_vid),
 	.reset(reset),
 	.reset_vid(sdram_init),
@@ -354,6 +378,10 @@ tc_memsys memsys
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 	.vga_r(VGA_R),
 	.vga_g(VGA_G),

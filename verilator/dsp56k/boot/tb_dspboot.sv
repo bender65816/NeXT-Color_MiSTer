@@ -26,9 +26,10 @@ tc_dsp56k #(.CLK_HZ(26000000)) dut (
 	.clk(clk), .reset(reset),
 	.stb(stb), .we(we), .addr2(addr2), .be(be), .wdata(wdata),
 	.rdata(rdata), .ack(ack),
-	.scr2(scr2), .int_dsp(int_dsp),
+	.scr2(scr2), .dsp_ram96(1'b0), .int_dsp(int_dsp),
 	.dd_req(dd_req), .dd_we(dd_we), .dd_wdata(dd_wdata), .dd_ack(1'b0),
-	.dd_rdata(8'd0), .dd_avail(1'b0), .dd_blkend(1'b0));
+	.dd_rdata(8'd0), .dd_avail(1'b0), .dd_blkend(1'b0),
+	.audio_in(16'sd0), .ssi_audio_l(), .ssi_audio_r());
 
 integer errors = 0;
 reg [31:0] script [0:65535];

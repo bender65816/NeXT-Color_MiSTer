@@ -20,6 +20,7 @@ module tc_memsys
 (
 	input             clk_sys,
 	input             clk_ram,       // 3x clk_sys, same PLL, phase aligned
+	input             clk_ram_ph,    // 3x clk_sys, +2.98 ns phase-shifted SDRAM_CLK
 	input             clk_vid,
 	input             reset,         // clk_sys (machine reset)
 	input             reset_vid,     // clk_vid
@@ -60,9 +61,13 @@ module tc_memsys
 	input      [31:0] hreg,
 	input      [31:0] vreg,
 	input             video_enable,
-	input       [2:0] pal_we,        // Bt463 display-palette writes (clk_sys)
-	input       [3:0] pal_n,
+	input       [2:0] pal_we,
+	input       [9:0] pal_n,
 	input       [7:0] pal_d,
+	input             wtt_we,
+	input       [3:0] wtt_n,
+	input      [23:0] wtt_d,
+	input      [20:0] bt_cfg,
 	output            vbl_pulse,
 	output      [7:0] vga_r,
 	output      [7:0] vga_g,
@@ -111,6 +116,7 @@ sdram_beat32 #(.RAM_HZ(RAM_HZ)) sdr
 	.init      (sdram_init),
 	.clk_sys   (clk_sys),
 	.clk_ram   (clk_ram),
+	.clk_ram_ph(clk_ram_ph),
 
 	.req       (mem_req && is_ram),
 	.we        (mem_write),
@@ -211,6 +217,10 @@ tc_vram vram
 	.pal_we(pal_we),
 	.pal_n(pal_n),
 	.pal_d(pal_d),
+	.wtt_we(wtt_we),
+	.wtt_n(wtt_n),
+	.wtt_d(wtt_d),
+	.bt_cfg(bt_cfg),
 	.vbl_pulse(vbl_pulse),
 
 	.vga_r(vga_r),
